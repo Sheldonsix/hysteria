@@ -1,11 +1,13 @@
 package cmd
 
 import (
+	"io"
 	"net"
 	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/apernet/hysteria/app/v2/internal/firewall"
 	"github.com/apernet/hysteria/core/v2/client"
 	"github.com/stretchr/testify/assert"
 
@@ -42,6 +44,10 @@ func TestClientConfig(t *testing.T) {
 				HopInterval:    30 * time.Second,
 				MinHopInterval: 10 * time.Second,
 				MaxHopInterval: 50 * time.Second,
+			},
+			FakeTCP: clientConfigTransportFakeTCP{
+				HandshakeTimeout: 8 * time.Second,
+				DisableFirewall:  true,
 			},
 		},
 		Obfs: clientConfigObfs{
@@ -382,6 +388,135 @@ func TestClientTransportUDPHopIntervalConfig(t *testing.T) {
 		}).hopIntervalConfig()
 		assert.EqualError(t, err, "minHopInterval and maxHopInterval must both be set")
 	})
+}
+
+func TestClientFakeTCPConfigAndValidation(t *testing.T) {
+	t.Run("valid faketcp forces DisableGSO and DisablePathMTUDiscovery", func(t *testing.T) {
+		cfg := clientConfig{
+			Server: "198.51.100.10:443",
+			Auth:   "secret",
+			Transport: clientConfigTransport{
+				Type: "faketcp",
+				FakeTCP: clientConfigTransportFakeTCP{
+					HandshakeTimeout: 5 * time.Second,
+					DisableFirewall:  true,
+				},
+			},
+		}
+		hyCfg, err := cfg.Config()
+		assert.NoError(t, err)
+		assert.NotNil(t, hyCfg.ConnFactory)
+		assert.True(t, hyCfg.QUICConfig.DisableGSO)
+		assert.True(t, hyCfg.QUICConfig.DisablePathMTUDiscovery)
+	})
+
+	t.Run("rejects faketcp with mimic", func(t *testing.T) {
+		cfg := clientConfig{
+			Server:    "198.51.100.10:443",
+			Transport: clientConfigTransport{Type: "faketcp"},
+			Mimic:     mimicConfig{Enabled: true},
+		}
+		_, err := cfg.Config()
+		assert.ErrorContains(t, err, "mimic")
+	})
+
+	t.Run("rejects faketcp with port hopping", func(t *testing.T) {
+		cfg := clientConfig{
+			Server:    "198.51.100.10:20000-20010",
+			Transport: clientConfigTransport{Type: "faketcp"},
+		}
+		_, err := cfg.Config()
+		assert.ErrorContains(t, err, "port hopping")
+	})
+
+	t.Run("rejects faketcp with realm", func(t *testing.T) {
+		cfg := clientConfig{
+			Server:    "realm://example.com:443/room1",
+			Transport: clientConfigTransport{Type: "faketcp"},
+		}
+		_, err := cfg.Config()
+		assert.ErrorContains(t, err, "realm")
+	})
+
+	t.Run("rejects faketcp with fdControlUnixSocket", func(t *testing.T) {
+		cfg := clientConfig{
+			Server:    "198.51.100.10:443",
+			Transport: clientConfigTransport{Type: "faketcp"},
+			QUIC: clientConfigQUIC{
+				Sockopts: clientConfigQUICSockopts{
+					FdControlUnixSocket: stringRef("/tmp/test.sock"),
+				},
+			},
+		}
+		_, err := cfg.Config()
+		assert.ErrorContains(t, err, "fdControlUnixSocket")
+	})
+
+	t.Run("rejects out-of-range handshakeTimeout", func(t *testing.T) {
+		cfg := clientConfig{
+			Server: "198.51.100.10:443",
+			Transport: clientConfigTransport{
+				Type:    "faketcp",
+				FakeTCP: clientConfigTransportFakeTCP{HandshakeTimeout: 500 * time.Millisecond},
+			},
+		}
+		_, err := cfg.Config()
+		assert.ErrorContains(t, err, "handshakeTimeout")
+	})
+
+	t.Run("rejects faketcp with hysteria2 URI port hopping", func(t *testing.T) {
+		cfg := clientConfig{
+			Server:    "hysteria2://pass@198.51.100.10:20000-20010/",
+			Transport: clientConfigTransport{Type: "faketcp"},
+		}
+		_, err := cfg.Config()
+		assert.ErrorContains(t, err, "port hopping")
+	})
+}
+
+type closeFunc func() error
+
+func (f closeFunc) Close() error { return f() }
+
+func TestFakeTCPFirewallManagerDynamicReconnect(t *testing.T) {
+	var installed []string
+	var closed []string
+	mgr := newFakeTCPFirewallManager(false)
+	mgr.setupFn = func(rule firewall.FakeTCPRSTRule) (io.Closer, error) {
+		key := rule.IPs[0].String()
+		installed = append(installed, key)
+		return closeFunc(func() error {
+			closed = append(closed, key)
+			return nil
+		}), nil
+	}
+
+	addr1 := &net.UDPAddr{IP: net.ParseIP("198.51.100.1"), Port: 443}
+	addr2 := &net.UDPAddr{IP: net.ParseIP("198.51.100.2"), Port: 443}
+
+	// First dial installs rule; repeat dial to same IP is a no-op.
+	assert.NoError(t, mgr.Ensure(addr1))
+	assert.NoError(t, mgr.Ensure(addr1))
+	assert.Equal(t, []string{"198.51.100.1"}, installed)
+
+	// Reconnect after DDNS change installs rule for the new IP.
+	assert.NoError(t, mgr.Ensure(addr2))
+	assert.Equal(t, []string{"198.51.100.1", "198.51.100.2"}, installed)
+
+	// Close cleans up every installed handle in reverse order.
+	assert.NoError(t, mgr.Close())
+	assert.Equal(t, []string{"198.51.100.2", "198.51.100.1"}, closed)
+
+	// Disabled manager never installs rules.
+	disabledMgr := newFakeTCPFirewallManager(true)
+	called := false
+	disabledMgr.setupFn = func(firewall.FakeTCPRSTRule) (io.Closer, error) {
+		called = true
+		return nil, nil
+	}
+	assert.NoError(t, disabledMgr.Ensure(addr1))
+	assert.False(t, called)
+	assert.NoError(t, disabledMgr.Close())
 }
 
 func stringRef(s string) *string {

@@ -292,3 +292,166 @@ func TestUDPPortRedirectDestinationScope(t *testing.T) {
 		})
 	}
 }
+
+type predRunner struct {
+	paths  map[string]bool
+	cmds   [][]string
+	failIf func(name string, args []string) error
+}
+
+func (r *predRunner) LookPath(file string) (string, error) {
+	if r.paths[file] {
+		return "/usr/sbin/" + file, nil
+	}
+	return "", errors.New("not found")
+}
+
+func (r *predRunner) Run(name string, args ...string) error {
+	r.cmds = append(r.cmds, append([]string{name}, args...))
+	if r.failIf != nil {
+		return r.failIf(name, args)
+	}
+	return nil
+}
+
+func TestSetupFakeTCPBlockRSTNFTablesServerAndUniqueTables(t *testing.T) {
+	r1 := &predRunner{paths: map[string]bool{"nft": true}}
+	r2 := &predRunner{paths: map[string]bool{"nft": true}}
+
+	rule := FakeTCPRSTRule{
+		IsServer:   true,
+		Port:       443,
+		EnableIPv4: true,
+		EnableIPv6: true,
+	}
+
+	c1, err := setupFakeTCPBlockRSTWithRunner(r1, rule)
+	require.NoError(t, err)
+	c2, err := setupFakeTCPBlockRSTWithRunner(r2, rule)
+	require.NoError(t, err)
+
+	// Verify priority -300 (before nf_conntrack) and unique table names across concurrent instances.
+	require.GreaterOrEqual(t, len(r1.cmds), 6)
+	table1 := r1.cmds[0][4]
+	table2 := r2.cmds[0][4]
+	require.True(t, strings.HasPrefix(table1, "hysteria_ftcp_"))
+	require.NotEqual(t, table1, table2, "concurrent instances must use unique nftables table names")
+
+	chainLine := strings.Join(r1.cmds[1], " ")
+	require.Contains(t, chainLine, "type filter hook output priority -300; policy accept;")
+
+	ruleLine := strings.Join(r1.cmds[2], " ")
+	require.Contains(t, ruleLine, "tcp sport 443 tcp flags & rst != 0 drop")
+
+	// Close cleans up both ip and ip6 tables.
+	beforeClose := len(r1.cmds)
+	require.NoError(t, c1.Close())
+	require.NoError(t, c2.Close())
+	deleted := 0
+	for _, cmd := range r1.cmds[beforeClose:] {
+		if strings.Contains(strings.Join(cmd, " "), "delete table") {
+			deleted++
+		}
+	}
+	require.Equal(t, 2, deleted)
+}
+
+func TestSetupFakeTCPBlockRSTNFTablesClientMultiIPAndOpenWrtIPv6Degrade(t *testing.T) {
+	warned := false
+	runner := &predRunner{
+		paths: map[string]bool{"nft": true},
+		failIf: func(name string, args []string) error {
+			// Simulate IPv4-only OpenWrt where ip6 family fails.
+			if len(args) >= 3 && args[2] == "ip6" {
+				return errors.New("ip6 family unsupported")
+			}
+			return nil
+		},
+	}
+
+	cleanup, err := setupFakeTCPBlockRSTWithRunner(runner, FakeTCPRSTRule{
+		IsServer: false,
+		IPs: []net.IP{
+			net.ParseIP("198.51.100.1"),
+			net.ParseIP("198.51.100.2"),
+			net.ParseIP("2001:db8::1"),
+		},
+		Port: 8443,
+		Warn: func(_ string, _ error) { warned = true },
+	})
+	require.NoError(t, err)
+	require.True(t, warned, "expected warning when IPv6 client firewall rule degrades gracefully")
+
+	// Verify both IPv4 destination rules were added.
+	var joined []string
+	for _, cmd := range runner.cmds {
+		joined = append(joined, strings.Join(cmd, " "))
+	}
+	all := strings.Join(joined, "\n")
+	require.Contains(t, all, "ip daddr 198.51.100.1 tcp dport 8443 tcp flags & rst != 0 drop")
+	require.Contains(t, all, "ip daddr 198.51.100.2 tcp dport 8443 tcp flags & rst != 0 drop")
+
+	require.NoError(t, cleanup.Close())
+}
+
+func TestSetupFakeTCPBlockRSTIPTablesRawToFilterFallback(t *testing.T) {
+	// Simulate stripped OpenWrt without kmod-ipt-raw: -t raw fails, must fall back to -t filter.
+	runner := &predRunner{
+		paths: map[string]bool{"iptables": true},
+		failIf: func(_ string, args []string) error {
+			if strings.Contains(strings.Join(args, " "), "-t raw") {
+				return errors.New("iptables: Table does not exist (raw)")
+			}
+			return nil
+		},
+	}
+
+	cleanup, err := setupFakeTCPBlockRSTWithRunner(runner, FakeTCPRSTRule{
+		IsServer:   true,
+		IPs:        []net.IP{net.ParseIP("192.0.2.5")},
+		Port:       443,
+		EnableIPv4: true,
+		EnableIPv6: false,
+	})
+	require.NoError(t, err)
+
+	// First attempt is -t raw, second is -t filter fallback.
+	require.Len(t, runner.cmds, 2)
+	require.Contains(t, strings.Join(runner.cmds[0], " "), "-t raw -I OUTPUT 1 -s 192.0.2.5 -p tcp --sport 443 --tcp-flags RST RST -j DROP")
+	require.Contains(t, strings.Join(runner.cmds[1], " "), "-t filter -I OUTPUT 1 -s 192.0.2.5 -p tcp --sport 443 --tcp-flags RST RST -j DROP")
+
+	// Close must delete from -t filter (the table that actually succeeded).
+	require.NoError(t, cleanup.Close())
+	require.Len(t, runner.cmds, 3)
+	require.Contains(t, strings.Join(runner.cmds[2], " "), "-t filter -D OUTPUT -s 192.0.2.5 -p tcp --sport 443 --tcp-flags RST RST -j DROP")
+}
+
+func TestSetupFakeTCPBlockRSTIPTablesRawPreferredAndServerRollback(t *testing.T) {
+	// Server dual-stack where ip6tables fails: must strictly fail AND roll back IPv4 raw rule.
+	runner := &predRunner{
+		paths: map[string]bool{"iptables": true, "ip6tables": true},
+		failIf: func(name string, _ []string) error {
+			if name == "ip6tables" {
+				return errors.New("ip6tables failed")
+			}
+			return nil
+		},
+	}
+
+	_, err := setupFakeTCPBlockRSTWithRunner(runner, FakeTCPRSTRule{
+		IsServer:   true,
+		Port:       443,
+		EnableIPv4: true,
+		EnableIPv6: true,
+	})
+	require.Error(t, err)
+
+	// Verify IPv4 rule was inserted in -t raw AND rolled back with -t raw -D OUTPUT.
+	var joined []string
+	for _, cmd := range runner.cmds {
+		joined = append(joined, strings.Join(cmd, " "))
+	}
+	all := strings.Join(joined, "\n")
+	require.Contains(t, all, "iptables -w -t raw -I OUTPUT 1 -p tcp --sport 443 --tcp-flags RST RST -j DROP")
+	require.Contains(t, all, "iptables -w -t raw -D OUTPUT -p tcp --sport 443 --tcp-flags RST RST -j DROP")
+}

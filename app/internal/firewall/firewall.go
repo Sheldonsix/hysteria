@@ -8,6 +8,16 @@ import (
 	eUtils "github.com/apernet/hysteria/extras/v2/utils"
 )
 
+// FakeTCPRSTRule describes outbound kernel TCP RST suppression rules for FakeTCP.
+type FakeTCPRSTRule struct {
+	IsServer   bool
+	IPs        []net.IP
+	Port       uint16
+	EnableIPv4 bool
+	EnableIPv6 bool
+	Warn       func(msg string, err error)
+}
+
 type commandRunner interface {
 	LookPath(file string) (string, error)
 	Run(name string, args ...string) error

@@ -56,16 +56,25 @@ func runSpeedtestCmd(cmd *cobra.Command, args []string) {
 }
 
 func runSpeedtest(v *viper.Viper, sizeBased bool) {
+	if msg, err := runSpeedtestE(v, sizeBased); err != nil {
+		logger.Fatal(msg, zap.Error(err))
+	}
+}
+
+func runSpeedtestE(v *viper.Viper, sizeBased bool) (string, error) {
 	if err := v.ReadInConfig(); err != nil {
-		logger.Fatal("failed to read client config", zap.Error(err))
+		return "failed to read client config", err
 	}
 	var config clientConfig
 	if err := v.Unmarshal(&config); err != nil {
-		logger.Fatal("failed to parse client config", zap.Error(err))
+		return "failed to parse client config", err
 	}
-	hyConfig, err := config.Config()
+	fwMgr := newFakeTCPFirewallManager(config.Transport.FakeTCP.DisableFirewall)
+	defer fwMgr.Close()
+
+	hyConfig, err := config.configWithFakeTCPFW(fwMgr)
 	if err != nil {
-		logger.Fatal("failed to load client config", zap.Error(err))
+		return "failed to load client config", err
 	}
 
 	mimicInst := config.startMimic()
@@ -73,7 +82,7 @@ func runSpeedtest(v *viper.Viper, sizeBased bool) {
 
 	c, info, err := client.NewClient(hyConfig)
 	if err != nil {
-		logger.Fatal("failed to initialize client", zap.Error(err))
+		return "failed to initialize client", err
 	}
 	defer c.Close()
 	logger.Info("connected to server",
@@ -85,26 +94,40 @@ func runSpeedtest(v *viper.Viper, sizeBased bool) {
 	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signalChan)
 
-	runChan := make(chan struct{}, 1)
+	type testResult struct {
+		msg string
+		err error
+	}
+	runChan := make(chan testResult, 1)
 	go func() {
 		if !skipDownload {
-			runSingleTest(c, sizeBased, true)
+			if msg, err := runSingleTest(c, sizeBased, true); err != nil {
+				runChan <- testResult{msg: msg, err: err}
+				return
+			}
 		}
 		if !skipUpload {
-			runSingleTest(c, sizeBased, false)
+			if msg, err := runSingleTest(c, sizeBased, false); err != nil {
+				runChan <- testResult{msg: msg, err: err}
+				return
+			}
 		}
-		runChan <- struct{}{}
+		runChan <- testResult{}
 	}()
 
 	select {
 	case <-signalChan:
 		logger.Info("received signal, shutting down gracefully")
-	case <-runChan:
+	case res := <-runChan:
+		if res.err != nil {
+			return res.msg, res.err
+		}
 		logger.Info("speed test complete")
 	}
+	return "", nil
 }
 
-func runSingleTest(c client.Client, sizeBased, download bool) {
+func runSingleTest(c client.Client, sizeBased, download bool) (string, error) {
 	name := "upload"
 	if download {
 		name = "download"
@@ -113,10 +136,9 @@ func runSingleTest(c client.Client, sizeBased, download bool) {
 	conn, err := c.TCP(speedtestAddr)
 	if err != nil {
 		if errors.As(err, &hyErrors.DialError{}) {
-			logger.Fatal("failed to connect (server may not support speed test)", zap.Error(err))
-		} else {
-			logger.Fatal("failed to connect", zap.Error(err))
+			return "failed to connect (server may not support speed test)", err
 		}
+		return "failed to connect", err
 	}
 	defer conn.Close()
 
@@ -153,9 +175,10 @@ func runSingleTest(c client.Client, sizeBased, download bool) {
 		err = sc.Upload(dataSize, dur, cb)
 	}
 	if err != nil {
-		logger.Fatal(name+" test failed", zap.Error(err))
+		return name + " test failed", err
 	}
 	logger.Info(name + " test complete")
+	return "", nil
 }
 
 func formatSpeed(bytes uint64, duration time.Duration, useBytes bool) string {

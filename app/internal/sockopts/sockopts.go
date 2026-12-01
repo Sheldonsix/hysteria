@@ -16,6 +16,9 @@ var (
 	bindInterfaceFunc       func(c *net.UDPConn, device string) error
 	firewallMarkFunc        func(c *net.UDPConn, fwmark uint32) error
 	fdControlUnixSocketFunc func(c *net.UDPConn, path string) error
+
+	bindInterfaceFDFunc func(fd int, device string) error
+	firewallMarkFDFunc  func(fd int, fwmark uint32) error
 )
 
 func (o *SocketOptions) CheckSupported() (err error) {
@@ -82,4 +85,26 @@ func (o *SocketOptions) applyToUDPConn(c *net.UDPConn) error {
 		}
 	}
 	return nil
+}
+
+// FDControlFunc returns a raw file-descriptor control callback applying
+// BindInterface and FirewallMark (used by non-UDP transports such as FakeTCP).
+// Returns nil when neither option is configured.
+func (o *SocketOptions) FDControlFunc() func(fd int) error {
+	if o == nil || (o.BindInterface == nil && o.FirewallMark == nil) {
+		return nil
+	}
+	return func(fd int) error {
+		if o.BindInterface != nil && bindInterfaceFDFunc != nil {
+			if err := bindInterfaceFDFunc(fd, *o.BindInterface); err != nil {
+				return fmt.Errorf("failed to bind to interface: %w", err)
+			}
+		}
+		if o.FirewallMark != nil && firewallMarkFDFunc != nil {
+			if err := firewallMarkFDFunc(fd, *o.FirewallMark); err != nil {
+				return fmt.Errorf("failed to set fwmark: %w", err)
+			}
+		}
+		return nil
+	}
 }

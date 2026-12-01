@@ -14,6 +14,12 @@ realm:
     timeout: 3s
     lifetime: 2h
 
+transport:
+  type: udp
+  faketcp:
+    idleTimeout: 180s
+    disableFirewall: true
+
 obfs:
   type: salamander
   salamander:

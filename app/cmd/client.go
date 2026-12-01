@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	stdHTTP "net/http"
 	"net/netip"
@@ -26,6 +27,7 @@ import (
 	"github.com/spf13/viper"
 	"go.uber.org/zap"
 
+	"github.com/apernet/hysteria/app/v2/internal/firewall"
 	"github.com/apernet/hysteria/app/v2/internal/forwarding"
 	"github.com/apernet/hysteria/app/v2/internal/http"
 	"github.com/apernet/hysteria/app/v2/internal/mimic"
@@ -41,6 +43,7 @@ import (
 	"github.com/apernet/hysteria/extras/v2/correctnet"
 	"github.com/apernet/hysteria/extras/v2/obfs"
 	"github.com/apernet/hysteria/extras/v2/realm"
+	"github.com/apernet/hysteria/extras/v2/transport/faketcp"
 	"github.com/apernet/hysteria/extras/v2/transport/udphop"
 )
 
@@ -130,9 +133,19 @@ type clientConfigTransportUDP struct {
 	MaxHopInterval time.Duration `mapstructure:"maxHopInterval"`
 }
 
+type clientConfigTransportFakeTCP struct {
+	HandshakeTimeout time.Duration `mapstructure:"handshakeTimeout"`
+	DisableFirewall  bool          `mapstructure:"disableFirewall"`
+}
+
 type clientConfigTransport struct {
-	Type string                   `mapstructure:"type"`
-	UDP  clientConfigTransportUDP `mapstructure:"udp"`
+	Type    string                       `mapstructure:"type"`
+	UDP     clientConfigTransportUDP     `mapstructure:"udp"`
+	FakeTCP clientConfigTransportFakeTCP `mapstructure:"faketcp"`
+}
+
+func (c *clientConfig) isFakeTCP() bool {
+	return strings.EqualFold(c.Transport.Type, "faketcp")
 }
 
 type clientConfigObfsSalamander struct {
@@ -291,6 +304,18 @@ func (c *clientConfig) fillConnFactory(hyConfig *client.Config) error {
 			openInner = func() (net.PacketConn, error) {
 				return so.ListenUDP()
 			}
+		}
+	case "faketcp":
+		remoteUDP, ok := hyConfig.ServerAddr.(*net.UDPAddr)
+		if !ok {
+			return configError{Field: "server", Err: errors.New("faketcp requires a single server address")}
+		}
+		ftOpts := faketcp.Options{
+			HandshakeTimeout: c.Transport.FakeTCP.HandshakeTimeout,
+			Control:          so.FDControlFunc(),
+		}
+		openInner = func() (net.PacketConn, error) {
+			return faketcp.Dial(remoteUDP, ftOpts)
 		}
 	default:
 		return configError{Field: "transport.type", Err: errors.New("unsupported transport type")}
@@ -457,7 +482,31 @@ func (c *clientConfig) validateMimic() error {
 	return nil
 }
 
+func (c *clientConfig) validateFakeTCP() error {
+	if !c.isFakeTCP() {
+		return nil
+	}
+	if _, ok, _ := c.parseRealmAddr(); ok {
+		return configError{Field: "transport.type", Err: errors.New("faketcp cannot be used with realm")}
+	}
+	if c.Mimic.Enabled {
+		return configError{Field: "transport.type", Err: errors.New("faketcp cannot be used with mimic")}
+	}
+	if c.QUIC.Sockopts.FdControlUnixSocket != nil {
+		return configError{Field: "quic.sockopts.fdControlUnixSocket", Err: errors.New("cannot be used with faketcp")}
+	}
+	if ht := c.Transport.FakeTCP.HandshakeTimeout; ht != 0 && (ht < time.Second || ht > 60*time.Second) {
+		return configError{Field: "transport.faketcp.handshakeTimeout", Err: errors.New("must be between 1s and 60s")}
+	}
+	_, port, _ := parseServerAddrString(c.Server)
+	if isPortHoppingPort(port) {
+		return configError{Field: "transport.type", Err: errors.New("faketcp cannot be used with port hopping")}
+	}
+	return nil
+}
+
 func (c *clientConfig) fillQUICConfig(hyConfig *client.Config) error {
+	fakeTCP := c.isFakeTCP()
 	hyConfig.QUICConfig = client.QUICConfig{
 		InitialStreamReceiveWindow:     c.QUIC.InitStreamReceiveWindow,
 		MaxStreamReceiveWindow:         c.QUIC.MaxStreamReceiveWindow,
@@ -465,11 +514,12 @@ func (c *clientConfig) fillQUICConfig(hyConfig *client.Config) error {
 		MaxConnectionReceiveWindow:     c.QUIC.MaxConnectionReceiveWindow,
 		MaxIdleTimeout:                 c.QUIC.MaxIdleTimeout,
 		KeepAlivePeriod:                c.QUIC.KeepAlivePeriod,
-		DisablePathMTUDiscovery:        c.QUIC.DisablePathMTUDiscovery,
+		DisablePathMTUDiscovery:        c.QUIC.DisablePathMTUDiscovery || fakeTCP,
 		DisableChromeParrot:            c.QUIC.DisableChromeParrot,
 		// Mimic rewrites packets after they leave the socket, which corrupts
-		// every segment but the first of a GSO batch.
-		DisableGSO: c.Mimic.Enabled,
+		// every segment but the first of a GSO batch. FakeTCP uses raw sockets
+		// which also do not support UDP GSO.
+		DisableGSO: c.Mimic.Enabled || fakeTCP,
 	}
 	return nil
 }
@@ -620,13 +670,16 @@ func (c *clientConfig) parseURI() bool {
 
 // Config validates the fields and returns a ready-to-use Hysteria client config
 func (c *clientConfig) Config() (*client.Config, error) {
+	c.parseURI()
+	if err := c.validateFakeTCP(); err != nil {
+		return nil, err
+	}
 	if realmAddr, ok, err := c.parseRealmAddr(); ok || err != nil {
 		if err != nil {
 			return nil, configError{Field: "server", Err: err}
 		}
 		return c.realmConfig(realmAddr)
 	}
-	c.parseURI()
 	hyConfig := &client.Config{}
 	fillers := []func(*client.Config) error{
 		c.fillServerAddr,
@@ -836,22 +889,40 @@ func runClientCmd(cmd *cobra.Command, args []string) {
 }
 
 func runClient(v *viper.Viper) {
+	if msg, err := runClientE(v); err != nil {
+		logger.Fatal(msg, zap.Error(err))
+	} else if msg != "" {
+		logger.Fatal(msg)
+	}
+}
+
+func runClientE(v *viper.Viper) (string, error) {
 	if err := v.ReadInConfig(); err != nil {
-		logger.Fatal("failed to read client config", zap.Error(err))
+		return "failed to read client config", err
 	}
 	var config clientConfig
 	if err := v.Unmarshal(&config); err != nil {
-		logger.Fatal("failed to parse client config", zap.Error(err))
+		return "failed to parse client config", err
 	}
 
+	config.parseURI()
 	if err := config.validateMimic(); err != nil {
-		logger.Fatal("failed to load client config", zap.Error(err))
+		return "failed to load client config", err
 	}
+	if err := config.validateFakeTCP(); err != nil {
+		return "failed to load client config", err
+	}
+
+	fwMgr := newFakeTCPFirewallManager(config.Transport.FakeTCP.DisableFirewall)
+	defer fwMgr.Close()
+
 	mimicInst := config.startMimic()
 	defer mimicInst.Close()
 
 	c, err := client.NewReconnectableClient(
-		config.Config,
+		func() (*client.Config, error) {
+			return config.configWithFakeTCPFW(fwMgr)
+		},
 		func(c client.Client, info *client.HandshakeInfo, count int) {
 			connectLog(info, count)
 			// On the client side, we start checking for updates after we successfully connect
@@ -864,7 +935,7 @@ func runClient(v *viper.Viper) {
 		}, config.Lazy,
 	)
 	if err != nil {
-		logger.Fatal("failed to initialize client", zap.Error(err))
+		return "failed to initialize client", err
 	}
 	defer c.Close()
 
@@ -917,8 +988,7 @@ func runClient(v *viper.Viper) {
 	if config.TUN != nil {
 		tunServer, err = newTUNServer(*config.TUN, c)
 		if err != nil {
-			_ = c.Close()
-			logger.Fatal("failed to load client config", zap.Error(err))
+			return "failed to load client config", err
 		}
 		// The TUN adds routes and rules to the system, remove them on exit
 		defer tunServer.Close()
@@ -944,18 +1014,10 @@ func runClient(v *viper.Viper) {
 		if r.OK {
 			logger.Info(r.Msg)
 		} else {
-			// Close these here as Fatal will exit the program without running defer
-			if tunServer != nil {
-				_ = tunServer.Close()
-			}
-			_ = c.Close()
-			if r.Err != nil {
-				logger.Fatal(r.Msg, zap.Error(r.Err))
-			} else {
-				logger.Fatal(r.Msg)
-			}
+			return r.Msg, r.Err
 		}
 	}
+	return "", nil
 }
 
 type clientModeRunner struct {
@@ -1554,4 +1616,112 @@ func (c *clientConfig) mimicServerAddrs() ([]*net.UDPAddr, error) {
 		addrs = append(addrs, &net.UDPAddr{IP: ip, Port: port})
 	}
 	return addrs, nil
+}
+
+type fakeTCPFirewallManager struct {
+	disabled bool
+	setupFn  func(firewall.FakeTCPRSTRule) (io.Closer, error)
+
+	mu       sync.Mutex
+	closed   bool
+	covered  map[netip.AddrPort]struct{}
+	cleanups []io.Closer
+}
+
+func newFakeTCPFirewallManager(disabled bool) *fakeTCPFirewallManager {
+	return &fakeTCPFirewallManager{
+		disabled: disabled,
+		setupFn:  firewall.SetupFakeTCPBlockRST,
+		covered:  make(map[netip.AddrPort]struct{}),
+	}
+}
+
+// Ensure guarantees an anti-RST firewall rule is installed for remote before dialing.
+// Subsequent calls for the same IP:port are O(1) no-ops; newly resolved DDNS IPs get
+// rules installed dynamically and all handles are cleaned up on Close.
+func (m *fakeTCPFirewallManager) Ensure(remote *net.UDPAddr) error {
+	if m == nil || m.disabled || remote == nil || remote.Port <= 0 || remote.Port > 65535 {
+		return nil
+	}
+	ip, ok := netip.AddrFromSlice(remote.IP)
+	if !ok {
+		return fmt.Errorf("invalid server IP %v for faketcp firewall", remote.IP)
+	}
+	key := netip.AddrPortFrom(ip.Unmap(), uint16(remote.Port))
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return net.ErrClosed
+	}
+	if _, exists := m.covered[key]; exists {
+		return nil
+	}
+	c, err := m.setupFn(firewall.FakeTCPRSTRule{
+		IsServer: false,
+		IPs:      []net.IP{net.IP(key.Addr().AsSlice())},
+		Port:     key.Port(),
+		Warn: func(msg string, warnErr error) {
+			if logger != nil {
+				logger.Warn(msg, zap.Error(warnErr))
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+	m.covered[key] = struct{}{}
+	if c != nil {
+		m.cleanups = append(m.cleanups, c)
+	}
+	return nil
+}
+
+func (m *fakeTCPFirewallManager) Close() error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	m.closed = true
+	cleanups := m.cleanups
+	m.cleanups = nil
+	m.covered = nil
+	m.mu.Unlock()
+
+	for i := len(cleanups) - 1; i >= 0; i-- {
+		_ = cleanups[i].Close()
+	}
+	return nil
+}
+
+type fakeTCPFWConnFactory struct {
+	inner client.ConnFactory
+	fw    *fakeTCPFirewallManager
+}
+
+func (f *fakeTCPFWConnFactory) New(addr net.Addr) (net.PacketConn, error) {
+	if udpAddr, ok := addr.(*net.UDPAddr); ok {
+		if err := f.fw.Ensure(udpAddr); err != nil {
+			return nil, fmt.Errorf("failed to setup faketcp firewall for %s: %w", udpAddr, err)
+		}
+	}
+	return f.inner.New(addr)
+}
+
+func (c *clientConfig) configWithFakeTCPFW(fw *fakeTCPFirewallManager) (*client.Config, error) {
+	hyConfig, err := c.Config()
+	if err != nil {
+		return nil, err
+	}
+	if c.isFakeTCP() && fw != nil && hyConfig.ConnFactory != nil {
+		hyConfig.ConnFactory = &fakeTCPFWConnFactory{
+			inner: hyConfig.ConnFactory,
+			fw:    fw,
+		}
+	}
+	return hyConfig, nil
 }

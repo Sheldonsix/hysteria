@@ -21,6 +21,9 @@ transport:
     hopInterval: 30s
     minHopInterval: 10s
     maxHopInterval: 50s
+  faketcp:
+    handshakeTimeout: 8s
+    disableFirewall: true
 
 obfs:
   type: salamander

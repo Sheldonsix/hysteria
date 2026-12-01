@@ -33,16 +33,25 @@ func runPingCmd(cmd *cobra.Command, args []string) {
 }
 
 func runPing(v *viper.Viper, addr string) {
+	if msg, err := runPingE(v, addr); err != nil {
+		logger.Fatal(msg, zap.Error(err))
+	}
+}
+
+func runPingE(v *viper.Viper, addr string) (string, error) {
 	if err := v.ReadInConfig(); err != nil {
-		logger.Fatal("failed to read client config", zap.Error(err))
+		return "failed to read client config", err
 	}
 	var config clientConfig
 	if err := v.Unmarshal(&config); err != nil {
-		logger.Fatal("failed to parse client config", zap.Error(err))
+		return "failed to parse client config", err
 	}
-	hyConfig, err := config.Config()
+	fwMgr := newFakeTCPFirewallManager(config.Transport.FakeTCP.DisableFirewall)
+	defer fwMgr.Close()
+
+	hyConfig, err := config.configWithFakeTCPFW(fwMgr)
 	if err != nil {
-		logger.Fatal("failed to load client config", zap.Error(err))
+		return "failed to load client config", err
 	}
 
 	mimicInst := config.startMimic()
@@ -50,7 +59,7 @@ func runPing(v *viper.Viper, addr string) {
 
 	c, info, err := client.NewClient(hyConfig)
 	if err != nil {
-		logger.Fatal("failed to initialize client", zap.Error(err))
+		return "failed to initialize client", err
 	}
 	defer c.Close()
 	logger.Info("connected to server",
@@ -62,9 +71,11 @@ func runPing(v *viper.Viper, addr string) {
 	start := time.Now()
 	conn, err := c.TCP(addr)
 	if err != nil {
-		logger.Fatal("failed to connect", zap.Error(err), zap.String("time", time.Since(start).String()))
+		logger.Error("failed to connect", zap.Error(err), zap.String("time", time.Since(start).String()))
+		return "failed to connect", err
 	}
 	defer conn.Close()
 
 	logger.Info("connected", zap.String("time", time.Since(start).String()))
+	return "", nil
 }

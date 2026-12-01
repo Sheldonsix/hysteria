@@ -19,6 +19,12 @@ func init() {
 	bindInterfaceFunc = bindInterfaceImpl
 	firewallMarkFunc = firewallMarkImpl
 	fdControlUnixSocketFunc = fdControlUnixSocketImpl
+	bindInterfaceFDFunc = func(fd int, device string) error {
+		return unix.BindToDevice(fd, device)
+	}
+	firewallMarkFDFunc = func(fd int, fwmark uint32) error {
+		return unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_MARK, int(fwmark))
+	}
 }
 
 func controlUDPConn(c *net.UDPConn, cb func(fd int) error) (err error) {

@@ -51,6 +51,7 @@ import (
 	"github.com/apernet/hysteria/extras/v2/realm"
 	"github.com/apernet/hysteria/extras/v2/sniff"
 	"github.com/apernet/hysteria/extras/v2/trafficlogger"
+	"github.com/apernet/hysteria/extras/v2/transport/faketcp"
 	eUtils "github.com/apernet/hysteria/extras/v2/utils"
 )
 
@@ -74,6 +75,7 @@ func init() {
 type serverConfig struct {
 	Listen                string                      `mapstructure:"listen"`
 	Realm                 serverConfigRealm           `mapstructure:"realm"`
+	Transport             serverConfigTransport       `mapstructure:"transport"`
 	Obfs                  serverConfigObfs            `mapstructure:"obfs"`
 	TLS                   *serverConfigTLS            `mapstructure:"tls"`
 	ACME                  *serverConfigACME           `mapstructure:"acme"`
@@ -103,6 +105,20 @@ type serverConfigRealm struct {
 	Insecure          bool                   `mapstructure:"insecure"`
 	IPMode            string                 `mapstructure:"ipMode"`
 	PortMapping       realmPortMappingConfig `mapstructure:"portMapping"`
+}
+
+type serverConfigTransportFakeTCP struct {
+	IdleTimeout     time.Duration `mapstructure:"idleTimeout"`
+	DisableFirewall bool          `mapstructure:"disableFirewall"`
+}
+
+type serverConfigTransport struct {
+	Type    string                       `mapstructure:"type"`
+	FakeTCP serverConfigTransportFakeTCP `mapstructure:"faketcp"`
+}
+
+func (c *serverConfig) isFakeTCP() bool {
+	return strings.EqualFold(c.Transport.Type, "faketcp")
 }
 
 type serverConfigObfsSalamander struct {
@@ -336,6 +352,117 @@ type serverConfigMasquerade struct {
 	ForceHTTPS  bool                         `mapstructure:"forceHTTPS"`
 }
 
+func parseTCPPort(addr string) (int, bool) {
+	if addr == "" {
+		return 0, false
+	}
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, false
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p <= 0 || p > 65535 {
+		return 0, false
+	}
+	return p, true
+}
+
+func (c *serverConfig) validateTransport(_ *server.Config) error {
+	switch strings.ToLower(c.Transport.Type) {
+	case "", "udp":
+		return nil
+	case "faketcp":
+	default:
+		return configError{Field: "transport.type", Err: errors.New("unsupported transport type")}
+	}
+
+	if _, ok, _ := parseServerRealmAddr(c.Listen); ok {
+		return configError{Field: "transport.type", Err: errors.New("faketcp cannot be used with realm")}
+	}
+	if c.Mimic.Enabled {
+		return configError{Field: "transport.type", Err: errors.New("faketcp cannot be used with mimic")}
+	}
+	if it := c.Transport.FakeTCP.IdleTimeout; it != 0 && (it < 10*time.Second || it > 3600*time.Second) {
+		return configError{Field: "transport.faketcp.idleTimeout", Err: errors.New("must be between 10s and 3600s")}
+	}
+
+	listenAddr := c.Listen
+	if listenAddr == "" {
+		listenAddr = defaultListenAddr
+	}
+	uAddr, portUnion, err := resolveServerListenAddr(listenAddr)
+	if err != nil {
+		return configError{Field: "listen", Err: err}
+	}
+	if len(portUnion) > 0 {
+		return configError{Field: "transport.type", Err: errors.New("faketcp cannot be used with port range listening")}
+	}
+	listenPort := uAddr.Port
+	if listenPort == 0 {
+		return nil
+	}
+
+	if p, ok := parseTCPPort(c.Masquerade.ListenHTTP); ok && p == listenPort {
+		return configError{Field: "masquerade.listenHTTP", Err: fmt.Errorf("TCP port %d conflicts with faketcp listen port", listenPort)}
+	}
+	if p, ok := parseTCPPort(c.Masquerade.ListenHTTPS); ok && p == listenPort {
+		return configError{Field: "masquerade.listenHTTPS", Err: fmt.Errorf("TCP port %d conflicts with faketcp listen port", listenPort)}
+	}
+	if p, ok := parseTCPPort(c.TrafficStats.Listen); ok && p == listenPort {
+		return configError{Field: "trafficStats.listen", Err: fmt.Errorf("TCP port %d conflicts with faketcp listen port", listenPort)}
+	}
+
+	// Check effective active ACME TCP challenge ports (matching fillTLSConfig).
+	if c.TLS == nil && c.ACME != nil {
+		checkACMEPort := func(port int, field string) error {
+			if port == listenPort {
+				return configError{Field: field, Err: fmt.Errorf("ACME TCP challenge port %d conflicts with faketcp listen port", listenPort)}
+			}
+			return nil
+		}
+		switch strings.ToLower(c.ACME.Type) {
+		case "http":
+			p := c.ACME.HTTP.AltPort
+			if p == 0 {
+				p = 80
+			}
+			if err := checkACMEPort(p, "acme.http"); err != nil {
+				return err
+			}
+		case "tls":
+			p := c.ACME.TLS.AltPort
+			if p == 0 {
+				p = 443
+			}
+			if err := checkACMEPort(p, "acme.tls"); err != nil {
+				return err
+			}
+		case "dns":
+			// DNS-01 uses no local TCP port.
+		case "":
+			if !c.ACME.DisableHTTP {
+				p := c.ACME.AltHTTPPort
+				if p == 0 {
+					p = 80
+				}
+				if err := checkACMEPort(p, "acme"); err != nil {
+					return err
+				}
+			}
+			if !c.ACME.DisableTLSALPN {
+				p := c.ACME.AltTLSALPNPort
+				if p == 0 {
+					p = 443
+				}
+				if err := checkACMEPort(p, "acme"); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (c *serverConfig) fillConn(hyConfig *server.Config) error {
 	if realmAddr, ok, err := parseServerRealmAddr(c.Listen); ok || err != nil {
 		if err != nil {
@@ -351,22 +478,58 @@ func (c *serverConfig) fillConn(hyConfig *server.Config) error {
 	if err != nil {
 		return configError{Field: "listen", Err: err}
 	}
-	conn, err := correctnet.ListenUDP("udp", uAddr)
-	if err != nil {
-		return configError{Field: "listen", Err: err}
-	}
-	var packetConn net.PacketConn = conn
+	var packetConn net.PacketConn
 	var cleanup io.Closer
-	if len(portUnion) > 0 {
-		cleanup, err = firewall.SetupUDPPortRedirect(uAddr, portUnion)
+	if c.isFakeTCP() {
+		ftConn, err := faketcp.Listen(uAddr, faketcp.Options{
+			IdleTimeout: c.Transport.FakeTCP.IdleTimeout,
+		})
 		if err != nil {
-			_ = conn.Close()
 			return configError{Field: "listen", Err: err}
+		}
+		packetConn = ftConn
+		if !c.Transport.FakeTCP.DisableFirewall {
+			enableV4, enableV6 := true, false
+			if bf, ok := ftConn.(faketcp.BoundFamilies); ok {
+				enableV4, enableV6 = bf.BoundFamilies()
+			}
+			boundPort := uAddr.Port
+			if la, ok := ftConn.LocalAddr().(*net.UDPAddr); ok && la.Port > 0 {
+				boundPort = la.Port
+			}
+			var ips []net.IP
+			if uAddr.IP != nil && !uAddr.IP.IsUnspecified() {
+				ips = []net.IP{uAddr.IP}
+			}
+			cleanup, err = firewall.SetupFakeTCPBlockRST(firewall.FakeTCPRSTRule{
+				IsServer:   true,
+				IPs:        ips,
+				Port:       uint16(boundPort),
+				EnableIPv4: enableV4,
+				EnableIPv6: enableV6,
+			})
+			if err != nil {
+				_ = ftConn.Close()
+				return configError{Field: "transport.faketcp", Err: err}
+			}
+		}
+	} else {
+		conn, err := correctnet.ListenUDP("udp", uAddr)
+		if err != nil {
+			return configError{Field: "listen", Err: err}
+		}
+		packetConn = conn
+		if len(portUnion) > 0 {
+			cleanup, err = firewall.SetupUDPPortRedirect(uAddr, portUnion)
+			if err != nil {
+				_ = conn.Close()
+				return configError{Field: "listen", Err: err}
+			}
 		}
 	}
 	wrapped, err := c.wrapObfs(packetConn)
 	if err != nil {
-		_ = conn.Close()
+		_ = packetConn.Close()
 		if cleanup != nil {
 			_ = cleanup.Close()
 		}
@@ -1204,6 +1367,7 @@ func genZeroSSLEAB(email string) (*acme.EAB, error) {
 }
 
 func (c *serverConfig) fillQUICConfig(hyConfig *server.Config) error {
+	fakeTCP := c.isFakeTCP()
 	hyConfig.QUICConfig = server.QUICConfig{
 		InitialStreamReceiveWindow:     c.QUIC.InitStreamReceiveWindow,
 		MaxStreamReceiveWindow:         c.QUIC.MaxStreamReceiveWindow,
@@ -1211,10 +1375,10 @@ func (c *serverConfig) fillQUICConfig(hyConfig *server.Config) error {
 		MaxConnectionReceiveWindow:     c.QUIC.MaxConnectionReceiveWindow,
 		MaxIdleTimeout:                 c.QUIC.MaxIdleTimeout,
 		MaxIncomingStreams:             c.QUIC.MaxIncomingStreams,
-		DisablePathMTUDiscovery:        c.QUIC.DisablePathMTUDiscovery,
+		DisablePathMTUDiscovery:        c.QUIC.DisablePathMTUDiscovery || fakeTCP,
 		DisableStatelessReset:          c.QUIC.DisableStatelessReset,
-		// See the client side: Mimic and GSO are mutually exclusive.
-		DisableGSO: c.Mimic.Enabled,
+		// See the client side: Mimic and FakeTCP are mutually exclusive with UDP GSO.
+		DisableGSO: c.Mimic.Enabled || fakeTCP,
 	}
 	return nil
 }
@@ -1682,6 +1846,7 @@ func (c *serverConfig) fillMasqHandler(hyConfig *server.Config) error {
 func (c *serverConfig) Config() (*server.Config, error) {
 	hyConfig := &server.Config{}
 	fillers := []func(*server.Config) error{
+		c.validateTransport,
 		c.fillConn,
 		c.fillTLSConfig,
 		c.fillQUICConfig,
@@ -1699,6 +1864,12 @@ func (c *serverConfig) Config() (*server.Config, error) {
 	}
 	for _, f := range fillers {
 		if err := f(hyConfig); err != nil {
+			if hyConfig.Conn != nil {
+				_ = hyConfig.Conn.Close()
+			}
+			if hyConfig.Cleanup != nil {
+				_ = hyConfig.Cleanup.Close()
+			}
 			return nil, err
 		}
 	}
@@ -1712,16 +1883,31 @@ func runServerCmd(cmd *cobra.Command, args []string) {
 }
 
 func runServer(v *viper.Viper) {
+	if msg, err := runServerE(v); err != nil {
+		logger.Fatal(msg, zap.Error(err))
+	}
+}
+
+func runServerE(v *viper.Viper) (string, error) {
 	if err := v.ReadInConfig(); err != nil {
-		logger.Fatal("failed to read server config", zap.Error(err))
+		return "failed to read server config", err
 	}
 	var config serverConfig
 	if err := v.Unmarshal(&config); err != nil {
-		logger.Fatal("failed to parse server config", zap.Error(err))
+		return "failed to parse server config", err
 	}
 	hyConfig, err := config.Config()
 	if err != nil {
-		logger.Fatal("failed to load server config", zap.Error(err))
+		return "failed to load server config", err
+	}
+
+	cleanupOnEarlyFail := func() {
+		if hyConfig.Conn != nil {
+			_ = hyConfig.Conn.Close()
+		}
+		if hyConfig.Cleanup != nil {
+			_ = hyConfig.Cleanup.Close()
+		}
 	}
 
 	mimicInst, err := mimic.Start(
@@ -1736,14 +1922,22 @@ func runServer(v *viper.Viper) {
 		func(err error) { logger.Fatal("mimic stopped", zap.Error(err)) },
 	)
 	if err != nil {
-		logger.Fatal("failed to start mimic", zap.Error(err))
+		cleanupOnEarlyFail()
+		return "failed to start mimic", err
 	}
 	defer mimicInst.Close()
 
 	s, err := server.NewServer(hyConfig)
 	if err != nil {
-		logger.Fatal("failed to initialize server", zap.Error(err))
+		cleanupOnEarlyFail()
+		return "failed to initialize server", err
 	}
+	defer func() {
+		if cerr := s.Close(); cerr != nil {
+			logger.Error("failed to shut down server cleanly", zap.Error(cerr))
+		}
+	}()
+
 	if config.Listen != "" {
 		logger.Info("server up and running", zap.String("listen", config.Listen))
 	} else {
@@ -1774,9 +1968,10 @@ func runServer(v *viper.Viper) {
 		}
 	case err := <-serveErrChan:
 		if err != nil {
-			logger.Fatal("failed to serve", zap.Error(err))
+			return "failed to serve", err
 		}
 	}
+	return "", nil
 }
 
 func runTrafficStatsServer(listen string, handler http.Handler) {

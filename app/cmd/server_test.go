@@ -38,6 +38,13 @@ func TestServerConfig(t *testing.T) {
 				Lifetime: 2 * time.Hour,
 			},
 		},
+		Transport: serverConfigTransport{
+			Type: "udp",
+			FakeTCP: serverConfigTransportFakeTCP{
+				IdleTimeout:     180 * time.Second,
+				DisableFirewall: true,
+			},
+		},
 		Obfs: serverConfigObfs{
 			Type: "salamander",
 			Salamander: serverConfigObfsSalamander{
@@ -361,4 +368,126 @@ func TestRealmConnectAddrsCacheHit(t *testing.T) {
 	// Mutating the returned slice must not affect the cached one.
 	got[0] = netip.MustParseAddrPort("198.51.100.1:1")
 	assert.Equal(t, want, rt.addrs)
+}
+
+func TestServerFakeTCPValidationAndQUICFlags(t *testing.T) {
+	t.Run("forces DisableGSO and DisablePathMTUDiscovery", func(t *testing.T) {
+		c := serverConfig{
+			Transport: serverConfigTransport{Type: "faketcp"},
+		}
+		hyCfg := &server.Config{}
+		assert.NoError(t, c.fillQUICConfig(hyCfg))
+		assert.True(t, hyCfg.QUICConfig.DisableGSO)
+		assert.True(t, hyCfg.QUICConfig.DisablePathMTUDiscovery)
+	})
+
+	t.Run("rejects unsupported transport type", func(t *testing.T) {
+		c := serverConfig{Transport: serverConfigTransport{Type: "invalid"}}
+		assert.ErrorContains(t, c.validateTransport(nil), "unsupported transport type")
+	})
+
+	t.Run("rejects faketcp with mimic", func(t *testing.T) {
+		c := serverConfig{
+			Transport: serverConfigTransport{Type: "faketcp"},
+			Mimic:     mimicConfig{Enabled: true},
+		}
+		assert.ErrorContains(t, c.validateTransport(nil), "mimic")
+	})
+
+	t.Run("rejects faketcp with realm", func(t *testing.T) {
+		c := serverConfig{
+			Listen:    "realm://token@example.com/room",
+			Transport: serverConfigTransport{Type: "faketcp"},
+		}
+		assert.ErrorContains(t, c.validateTransport(nil), "realm")
+	})
+
+	t.Run("rejects faketcp with port range", func(t *testing.T) {
+		c := serverConfig{
+			Listen:    ":20000-20010",
+			Transport: serverConfigTransport{Type: "faketcp"},
+		}
+		assert.ErrorContains(t, c.validateTransport(nil), "port range")
+	})
+
+	t.Run("rejects out-of-range idleTimeout", func(t *testing.T) {
+		c := serverConfig{
+			Transport: serverConfigTransport{
+				Type:    "faketcp",
+				FakeTCP: serverConfigTransportFakeTCP{IdleTimeout: 5 * time.Second},
+			},
+		}
+		assert.ErrorContains(t, c.validateTransport(nil), "idleTimeout")
+	})
+
+	t.Run("rejects port conflicts with masquerade and trafficStats", func(t *testing.T) {
+		c1 := serverConfig{
+			Listen:     ":443",
+			Transport:  serverConfigTransport{Type: "faketcp"},
+			Masquerade: serverConfigMasquerade{ListenHTTPS: ":443"},
+		}
+		assert.ErrorContains(t, c1.validateTransport(nil), "masquerade.listenHTTPS")
+
+		c2 := serverConfig{
+			Listen:     ":80",
+			Transport:  serverConfigTransport{Type: "faketcp"},
+			Masquerade: serverConfigMasquerade{ListenHTTP: ":80"},
+		}
+		assert.ErrorContains(t, c2.validateTransport(nil), "masquerade.listenHTTP")
+
+		c3 := serverConfig{
+			Listen:       ":9999",
+			Transport:    serverConfigTransport{Type: "faketcp"},
+			TrafficStats: serverConfigTrafficStats{Listen: "127.0.0.1:9999"},
+		}
+		assert.ErrorContains(t, c3.validateTransport(nil), "trafficStats.listen")
+	})
+
+	t.Run("ACME effective challenge port conflict checks", func(t *testing.T) {
+		// acme.type=http disables TLS-ALPN-01 -> :443 is VALID, :80 conflicts.
+		cHTTP443 := serverConfig{
+			Listen:    "", // defaults to :443
+			Transport: serverConfigTransport{Type: "faketcp"},
+			ACME:      &serverConfigACME{Type: "http"},
+		}
+		assert.NoError(t, cHTTP443.validateTransport(nil))
+
+		cHTTP80 := serverConfig{
+			Listen:    ":80",
+			Transport: serverConfigTransport{Type: "faketcp"},
+			ACME:      &serverConfigACME{Type: "http"},
+		}
+		assert.ErrorContains(t, cHTTP80.validateTransport(nil), "acme.http")
+
+		// acme.type=tls enables TLS-ALPN-01 on 443 -> empty listen (:443) conflicts, :8443 is valid.
+		cTLS443 := serverConfig{
+			Listen:    "",
+			Transport: serverConfigTransport{Type: "faketcp"},
+			ACME:      &serverConfigACME{Type: "tls"},
+		}
+		assert.ErrorContains(t, cTLS443.validateTransport(nil), "acme.tls")
+
+		cTLSAlt := serverConfig{
+			Listen:    "192.0.2.1:8443",
+			Transport: serverConfigTransport{Type: "faketcp"},
+			ACME:      &serverConfigACME{Type: "tls", TLS: serverConfigACMETLS{AltPort: 8443}},
+		}
+		assert.ErrorContains(t, cTLSAlt.validateTransport(nil), "acme.tls")
+
+		// acme.type=dns uses no local TCP port -> :443 is valid.
+		cDNS443 := serverConfig{
+			Listen:    ":443",
+			Transport: serverConfigTransport{Type: "faketcp"},
+			ACME:      &serverConfigACME{Type: "dns"},
+		}
+		assert.NoError(t, cDNS443.validateTransport(nil))
+
+		// Legacy acme mode respects disableTLSALPN / disableHTTP.
+		cLegacyOK := serverConfig{
+			Listen:    ":443",
+			Transport: serverConfigTransport{Type: "faketcp"},
+			ACME:      &serverConfigACME{DisableTLSALPN: true},
+		}
+		assert.NoError(t, cLegacyOK.validateTransport(nil))
+	})
 }
