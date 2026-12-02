@@ -4,6 +4,8 @@ package faketcp
 
 import (
 	"encoding/binary"
+	"errors"
+	"net"
 	"net/netip"
 	"testing"
 
@@ -167,4 +169,80 @@ func TestParseIPv6PktInfoDst(t *testing.T) {
 	// Invalid or empty oob yields invalid Addr without panicking.
 	assert.False(t, parseIPv6PktInfoDst(nil).IsValid())
 	assert.False(t, parseIPv6PktInfoDst([]byte{1, 2, 3}).IsValid())
+}
+
+type fakeRawConn struct {
+	writeErr error
+	calls    int
+}
+
+func (f *fakeRawConn) Control(func(fd uintptr)) error   { return nil }
+func (f *fakeRawConn) Read(func(fd uintptr) bool) error { return nil }
+func (f *fakeRawConn) Write(fn func(fd uintptr) bool) error {
+	for {
+		f.calls++
+		if f.writeErr != nil {
+			return f.writeErr
+		}
+		if fn(42) {
+			return nil
+		}
+	}
+}
+
+func TestWriteRawWithRetry(t *testing.T) {
+	t.Run("swallows transient ENOBUFS as packet drop", func(t *testing.T) {
+		rc := &fakeRawConn{}
+		var attempts int
+		err := writeRawWithRetry(rc, func(fd int) error {
+			attempts++
+			return unix.ENOBUFS
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, attempts)
+	})
+
+	t.Run("retries EINTR until success", func(t *testing.T) {
+		rc := &fakeRawConn{}
+		var attempts int
+		err := writeRawWithRetry(rc, func(fd int) error {
+			attempts++
+			if attempts < 3 {
+				return unix.EINTR
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 3, attempts)
+	})
+
+	t.Run("waits on EAGAIN via rawConn.Write", func(t *testing.T) {
+		rc := &fakeRawConn{}
+		var attempts int
+		err := writeRawWithRetry(rc, func(fd int) error {
+			attempts++
+			if attempts == 1 {
+				return unix.EAGAIN
+			}
+			return nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 2, attempts)
+		assert.Equal(t, 2, rc.calls)
+	})
+
+	t.Run("propagates EMSGSIZE and fatal errors", func(t *testing.T) {
+		rc := &fakeRawConn{}
+		err := writeRawWithRetry(rc, func(fd int) error { return unix.EMSGSIZE })
+		assert.ErrorIs(t, err, unix.EMSGSIZE)
+
+		err = writeRawWithRetry(rc, func(fd int) error { return unix.EINVAL })
+		assert.ErrorIs(t, err, unix.EINVAL)
+	})
+
+	t.Run("propagates rawConn error", func(t *testing.T) {
+		rc := &fakeRawConn{writeErr: net.ErrClosed}
+		err := writeRawWithRetry(rc, func(fd int) error { return nil })
+		assert.True(t, errors.Is(err, net.ErrClosed))
+	})
 }

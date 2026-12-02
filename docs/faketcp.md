@@ -40,6 +40,39 @@ CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -trimpath -ldfl
 CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="-s -w" -o hysteria-linux-armv7 ./app
 ```
 
+### 2.1 GitHub Actions 自动编译发布
+
+仓库已内置 [`.github/workflows/faketcp-release.yml`](../.github/workflows/faketcp-release.yml)，支持两种触发方式自动运行测试、交叉编译全平台 Linux/OpenWrt 二进制并生成 `SHA256SUMS` 与 GitHub Release：
+
+- **推送 `faketcp-v*` 标签自动发布**：
+  ```bash
+  git tag faketcp-v0.1.0
+  git push origin faketcp-v0.1.0
+  ```
+- **在 GitHub Actions 页面手动触发**（`Build & Release FakeTCP` → `Run workflow`）：留空 `tag` 仅生成 Artifact；填入如 `faketcp-v0.1.0` 则直接发布对应 Release。
+
+### 2.2 一键安装脚本（Linux `systemd` / OpenWrt `procd`）
+
+脚本 [`scripts/install_faketcp.sh`](../scripts/install_faketcp.sh) 采用纯 POSIX `sh`，自动识别系统与架构、校验 `SHA256SUMS` 并配置开机自启服务：
+
+```sh
+# 交互式一键安装（Linux 默认引导服务端，OpenWrt 默认引导客户端）
+curl -fsSL https://raw.githubusercontent.com/Sheldonsix/hysteria/master/scripts/install_faketcp.sh | sh
+
+# OpenWrt（无 curl 时可用 wget）安装客户端并支持镜像加速前缀
+wget -qO- https://raw.githubusercontent.com/Sheldonsix/hysteria/master/scripts/install_faketcp.sh | sh -s -- install --mode client --mirror https://ghfast.top/
+
+# 使用本地已上传二进制离线安装
+sh install_faketcp.sh install --mode client --binary ./hysteria-linux-arm64
+
+# 仅升级二进制（保留现有配置并自动重启服务）
+sh install_faketcp.sh upgrade
+
+# 查看状态 / 卸载（加 --purge 同时删除配置目录）
+sh install_faketcp.sh status
+sh install_faketcp.sh uninstall --purge
+```
+
 ---
 
 ## 3. 配置说明

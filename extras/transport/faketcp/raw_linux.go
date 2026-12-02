@@ -320,22 +320,40 @@ func (w *linuxRawWire) WritePacket(localIP, remoteIP netip.Addr, tcpSegment []by
 		}
 	}
 
-	var writeErr error
-	err := w.rawConn.Write(func(fd uintptr) bool {
+	return writeRawWithRetry(w.rawConn, func(fd int) error {
 		if len(oob) > 0 {
-			_, writeErr = unix.SendmsgN(int(fd), tcpSegment, oob, sa, 0)
-		} else {
-			writeErr = unix.Sendto(int(fd), tcpSegment, 0, sa)
+			_, err := unix.SendmsgN(fd, tcpSegment, oob, sa, 0)
+			return err
 		}
-		if writeErr == unix.EAGAIN || writeErr == unix.EWOULDBLOCK {
-			return false
-		}
-		return true
+		return unix.Sendto(fd, tcpSegment, 0, sa)
 	})
-	if err != nil {
-		return err
+}
+
+// writeRawWithRetry executes a non-blocking raw socket send via rawConn, retrying
+// on EAGAIN/EWOULDBLOCK (via netpoll) and EINTR, and treating transient ENOBUFS
+// (Linux qdisc/NIC TX queue drop under bursts such as Brutal) as a silent packet
+// drop so QUIC loss recovery handles it instead of destroying the connection.
+func writeRawWithRetry(rawConn syscall.RawConn, sendFn func(fd int) error) error {
+	for {
+		var writeErr error
+		err := rawConn.Write(func(fd uintptr) bool {
+			writeErr = sendFn(int(fd))
+			if writeErr == unix.EAGAIN || writeErr == unix.EWOULDBLOCK {
+				return false
+			}
+			return true
+		})
+		if err != nil {
+			return err
+		}
+		if writeErr == unix.EINTR {
+			continue
+		}
+		if writeErr == unix.ENOBUFS {
+			return nil
+		}
+		return writeErr
 	}
-	return writeErr
 }
 
 func (w *linuxRawWire) ChecksumOffload() bool { return w.isIPv6 }
