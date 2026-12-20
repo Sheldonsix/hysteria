@@ -14,7 +14,7 @@ import (
 type queuedPacket struct {
 	buf  []byte
 	n    int
-	addr *net.UDPAddr
+	addr net.Addr
 }
 
 type fakeTCPConn struct {
@@ -28,14 +28,16 @@ type fakeTCPConn struct {
 	halfOpenTimeout time.Duration
 	gcInterval      time.Duration
 	maxHalfOpen     int
+	maxSessions     int
 
 	// Client-only single session.
 	clientSession *session
 
-	// Server-only session table keyed by normalized remote AddrPort.
-	sessionsMu    sync.RWMutex
-	sessions      map[netip.AddrPort]*session
-	halfOpenCount atomic.Int64
+	// Server-only session table keyed by normalized (localIP, remote AddrPort).
+	sessionsMu      sync.RWMutex
+	sessions        map[sessionKey]*session
+	pendingSessions map[sessionKey]*session
+	halfOpenCount   atomic.Int64
 
 	recvQueue chan queuedPacket
 	bufPool   sync.Pool
@@ -43,6 +45,11 @@ type fakeTCPConn struct {
 	deadlineMu   sync.Mutex
 	readDeadline time.Time
 	deadlineCh   chan struct{}
+
+	fatalOnce sync.Once
+	fatalMu   sync.Mutex
+	fatalErr  error
+	fatalCh   chan struct{}
 
 	closeOnce sync.Once
 	closeChan chan struct{}
@@ -61,8 +68,10 @@ func newBaseConn(isServer bool, wires []packetWire, local net.Addr, boundV4, bou
 		halfOpenTimeout: opts.halfOpenTimeout,
 		gcInterval:      opts.gcInterval,
 		maxHalfOpen:     opts.maxHalfOpen,
+		maxSessions:     opts.MaxSessions,
 		recvQueue:       make(chan queuedPacket, defaultRecvQueueSize),
 		deadlineCh:      make(chan struct{}),
+		fatalCh:         make(chan struct{}),
 		closeChan:       make(chan struct{}),
 		bufPool: sync.Pool{
 			New: func() any {
@@ -71,7 +80,8 @@ func newBaseConn(isServer bool, wires []packetWire, local net.Addr, boundV4, bou
 		},
 	}
 	if isServer {
-		c.sessions = make(map[netip.AddrPort]*session)
+		c.sessions = make(map[sessionKey]*session)
+		c.pendingSessions = make(map[sessionKey]*session)
 	}
 	return c
 }
@@ -105,8 +115,9 @@ func dialWithWire(wire packetWire, localIP netip.Addr, remote netip.AddrPort, op
 		return nil, err
 	}
 
-	// Clear handshake deadline before spawning background reader.
+	// Clear handshake deadlines before spawning background reader.
 	_ = wire.SetReadDeadline(time.Time{})
+	_ = wire.SetWriteDeadline(time.Time{})
 
 	c.wg.Add(1)
 	go c.readLoop(wire)
@@ -148,6 +159,9 @@ func (c *fakeTCPConn) clientHandshake(w packetWire, s *session, timeout time.Dur
 		}
 		raw, err := encodeSegment(txBuf, synSeg, s.localIP, remoteIP, w.IsIPv6(), w.ChecksumOffload())
 		if err != nil {
+			return err
+		}
+		if err := w.SetWriteDeadline(overallDeadline); err != nil {
 			return err
 		}
 		if err := w.WritePacket(s.localIP, remoteIP, raw); err != nil {
@@ -214,6 +228,9 @@ func (c *fakeTCPConn) clientHandshake(w packetWire, s *session, timeout time.Dur
 			if err != nil {
 				return err
 			}
+			if err := w.SetWriteDeadline(overallDeadline); err != nil {
+				return err
+			}
 			if err := w.WritePacket(s.localIP, remoteIP, ackRaw); err != nil {
 				return fmt.Errorf("faketcp: send ACK failed: %w", err)
 			}
@@ -242,7 +259,7 @@ func (c *fakeTCPConn) readLoop(w packetWire) {
 			if isTimeoutError(err) {
 				continue
 			}
-			// Non-timeout fatal read error when socket closed externally.
+			c.recordFatalError(err)
 			return
 		}
 
@@ -310,7 +327,11 @@ func (c *fakeTCPConn) handleClientSegment(w packetWire, remoteIP netip.Addr, seg
 
 	endSeq := seg.Seq + uint32(len(seg.Payload))
 	s.mu.Lock()
-	if seqAfter(endSeq, s.ackNum) {
+	if !seqPlausible(seg.Seq, endSeq, s.ackNum) {
+		s.mu.Unlock()
+		return
+	}
+	if seqAfter(endSeq, s.ackNum) && seqWithinWindow(endSeq, s.ackNum) {
 		s.ackNum = endSeq
 	}
 	if seg.HasTS {
@@ -319,11 +340,14 @@ func (c *fakeTCPConn) handleClientSegment(w packetWire, remoteIP netip.Addr, seg
 	s.lastSeen = time.Now()
 	s.mu.Unlock()
 
-	c.enqueuePayload(seg.Payload, s.remote)
+	c.enqueuePayload(seg.Payload, addrPortToUDPAddr(s.remote))
 }
 
 func (c *fakeTCPConn) handleServerSegment(w packetWire, localIP, remoteIP netip.Addr, seg tcpSegment) {
-	key := netip.AddrPortFrom(remoteIP, seg.SrcPort)
+	key := sessionKey{
+		localIP: localIP.Unmap(),
+		remote:  netip.AddrPortFrom(remoteIP, seg.SrcPort),
+	}
 
 	// Ignore unauthenticated RST packets to resist off-path RST spoofing.
 	if seg.Flags&flagRST != 0 {
@@ -338,7 +362,43 @@ func (c *fakeTCPConn) handleServerSegment(w packetWire, localIP, remoteIP netip.
 
 	c.sessionsMu.RLock()
 	s := c.sessions[key]
+	pending := c.pendingSessions[key]
 	c.sessionsMu.RUnlock()
+
+	// Promote pending reconnection handshake only after valid 3-way ACK arrives,
+	// so blind spoofed SYNs cannot tear down an active established session.
+	if pending != nil && seg.Flags&flagACK != 0 && seg.Flags&flagFIN == 0 {
+		pending.mu.Lock()
+		match := pending.state == stateSynReceived && seg.Ack == pending.localSeq
+		pending.mu.Unlock()
+		if match {
+			c.sessionsMu.Lock()
+			if c.pendingSessions[key] == pending {
+				delete(c.pendingSessions, key)
+				if old := c.sessions[key]; old != nil {
+					old.mu.Lock()
+					wasHalfOpen := old.state == stateSynReceived
+					old.state = stateClosed
+					old.mu.Unlock()
+					if wasHalfOpen {
+						c.halfOpenCount.Add(-1)
+					}
+				}
+				pending.mu.Lock()
+				if pending.state == stateSynReceived {
+					pending.state = stateEstablished
+					c.halfOpenCount.Add(-1)
+				}
+				pending.mu.Unlock()
+				c.sessions[key] = pending
+				s = pending
+			} else {
+				s = c.sessions[key]
+			}
+			c.sessionsMu.Unlock()
+		}
+	}
+
 	if s == nil {
 		return
 	}
@@ -361,6 +421,15 @@ func (c *fakeTCPConn) handleServerSegment(w packetWire, localIP, remoteIP netip.
 				}
 				s.state = stateClosed
 				s.mu.Unlock()
+				if p := c.pendingSessions[key]; p != nil {
+					delete(c.pendingSessions, key)
+					p.mu.Lock()
+					if p.state == stateSynReceived {
+						c.halfOpenCount.Add(-1)
+					}
+					p.state = stateClosed
+					p.mu.Unlock()
+				}
 			}
 			c.sessionsMu.Unlock()
 		}
@@ -386,13 +455,17 @@ func (c *fakeTCPConn) handleServerSegment(w packetWire, localIP, remoteIP netip.
 		s.state = stateEstablished
 		c.halfOpenCount.Add(-1)
 	}
+	endSeq := seg.Seq + uint32(len(seg.Payload))
+	if !seqPlausible(seg.Seq, endSeq, s.ackNum) {
+		s.mu.Unlock()
+		return
+	}
 	s.lastSeen = now
 	if seg.HasTS {
 		s.peerTSval = seg.TSval
 	}
 	if len(seg.Payload) > 0 {
-		endSeq := seg.Seq + uint32(len(seg.Payload))
-		if seqAfter(endSeq, s.ackNum) {
+		if seqAfter(endSeq, s.ackNum) && seqWithinWindow(endSeq, s.ackNum) {
 			s.ackNum = endSeq
 		}
 		deliver = true
@@ -400,11 +473,11 @@ func (c *fakeTCPConn) handleServerSegment(w packetWire, localIP, remoteIP netip.
 	s.mu.Unlock()
 
 	if deliver {
-		c.enqueuePayload(seg.Payload, key)
+		c.enqueuePayload(seg.Payload, &sessionAddr{localIP: key.localIP, remote: key.remote})
 	}
 }
 
-func (c *fakeTCPConn) handleServerSYN(w packetWire, localIP netip.Addr, key netip.AddrPort, seg tcpSegment) {
+func (c *fakeTCPConn) handleServerSYN(w packetWire, localIP netip.Addr, key sessionKey, seg tcpSegment) {
 	now := time.Now()
 	var replySeq, replyAck, tsOff, tsecr uint32
 	var replyLocalIP netip.Addr
@@ -435,9 +508,9 @@ func (c *fakeTCPConn) handleServerSYN(w packetWire, localIP netip.Addr, key neti
 			existing.mu.Unlock()
 			c.sessionsMu.Unlock()
 
-			c.sendControl(replyWire, replyLocalIP, key.Addr(), tcpSegment{
+			c.sendControl(replyWire, replyLocalIP, key.remote.Addr(), tcpSegment{
 				SrcPort: replyWire.LocalPort(),
-				DstPort: key.Port(),
+				DstPort: key.remote.Port(),
 				Seq:     replySeq,
 				Ack:     replyAck,
 				Flags:   flagSYN | flagACK,
@@ -447,15 +520,88 @@ func (c *fakeTCPConn) handleServerSYN(w packetWire, localIP netip.Addr, key neti
 			})
 			return
 		}
-		// Replacing an existing session (new client ISN from the same 4-tuple).
-		wasHalfOpen := existing.state == stateSynReceived
+		if existing.state == stateEstablished {
+			existing.mu.Unlock()
+			// Stage reconnection as pending without interrupting the established session.
+			pending := c.pendingSessions[key]
+			if pending != nil {
+				pending.mu.Lock()
+				if pending.peerISN == seg.Seq {
+					if seg.HasTS {
+						pending.peerTSval = seg.TSval
+					}
+					pending.lastSeen = now
+					replySeq = pending.serverISN
+					replyAck = pending.ackNum
+					tsOff = pending.tsOffset
+					tsecr = pending.peerTSval
+					replyLocalIP = pending.localIP
+					replyWire = pending.wire
+					pending.mu.Unlock()
+					c.sessionsMu.Unlock()
+
+					c.sendControl(replyWire, replyLocalIP, key.remote.Addr(), tcpSegment{
+						SrcPort: replyWire.LocalPort(),
+						DstPort: key.remote.Port(),
+						Seq:     replySeq,
+						Ack:     replyAck,
+						Flags:   flagSYN | flagACK,
+						Window:  defaultWindow,
+						TSval:   tsNow(tsOff),
+						TSecr:   tsecr,
+					})
+					return
+				}
+				pending.state = stateClosed
+				pending.mu.Unlock()
+			} else if c.halfOpenCount.Load() >= int64(c.maxHalfOpen) {
+				c.sessionsMu.Unlock()
+				return
+			}
+
+			serverISN := randUint32()
+			tsOff = randUint32()
+			if seg.HasTS {
+				tsecr = seg.TSval
+			}
+			newPending := &session{
+				state:     stateSynReceived,
+				wire:      w,
+				localIP:   localIP.Unmap(),
+				remote:    key.remote,
+				peerISN:   seg.Seq,
+				serverISN: serverISN,
+				localSeq:  serverISN + 1,
+				ackNum:    seg.Seq + 1,
+				tsOffset:  tsOff,
+				peerTSval: tsecr,
+				createdAt: now,
+				lastSeen:  now,
+			}
+			c.pendingSessions[key] = newPending
+			if pending == nil {
+				c.halfOpenCount.Add(1)
+			}
+			c.sessionsMu.Unlock()
+
+			c.sendControl(w, localIP, key.remote.Addr(), tcpSegment{
+				SrcPort: w.LocalPort(),
+				DstPort: key.remote.Port(),
+				Seq:     serverISN,
+				Ack:     seg.Seq + 1,
+				Flags:   flagSYN | flagACK,
+				Window:  defaultWindow,
+				TSval:   tsNow(tsOff),
+				TSecr:   tsecr,
+			})
+			return
+		}
+		// Replacing an existing half-open session (new client ISN before handshake completed).
 		existing.state = stateClosed
 		existing.mu.Unlock()
-		if wasHalfOpen {
-			c.halfOpenCount.Add(-1)
-		}
-	} else if c.halfOpenCount.Load() >= int64(c.maxHalfOpen) {
-		// O(1) half-open flood check without scanning or locking existing sessions.
+		c.halfOpenCount.Add(-1)
+	} else if c.halfOpenCount.Load() >= int64(c.maxHalfOpen) || len(c.sessions) >= c.maxSessions {
+		// O(1) half-open flood and total-session capacity checks.
 		c.sessionsMu.Unlock()
 		return
 	}
@@ -468,8 +614,8 @@ func (c *fakeTCPConn) handleServerSYN(w packetWire, localIP netip.Addr, key neti
 	s := &session{
 		state:     stateSynReceived,
 		wire:      w,
-		localIP:   localIP,
-		remote:    key,
+		localIP:   localIP.Unmap(),
+		remote:    key.remote,
 		peerISN:   seg.Seq,
 		serverISN: serverISN,
 		localSeq:  serverISN + 1,
@@ -483,9 +629,9 @@ func (c *fakeTCPConn) handleServerSYN(w packetWire, localIP netip.Addr, key neti
 	c.halfOpenCount.Add(1)
 	c.sessionsMu.Unlock()
 
-	c.sendControl(w, localIP, key.Addr(), tcpSegment{
+	c.sendControl(w, localIP, key.remote.Addr(), tcpSegment{
 		SrcPort: w.LocalPort(),
-		DstPort: key.Port(),
+		DstPort: key.remote.Port(),
 		Seq:     serverISN,
 		Ack:     seg.Seq + 1,
 		Flags:   flagSYN | flagACK,
@@ -505,12 +651,12 @@ func (c *fakeTCPConn) sendControl(w packetWire, localIP, remoteIP netip.Addr, se
 	_ = w.WritePacket(localIP, remoteIP, raw)
 }
 
-func (c *fakeTCPConn) enqueuePayload(payload []byte, remote netip.AddrPort) {
+func (c *fakeTCPConn) enqueuePayload(payload []byte, addr net.Addr) {
 	if len(payload) > packetBufSize {
 		// Allocate oversized buffer only for exceptional payloads > 4096B.
 		buf := make([]byte, len(payload))
 		copy(buf, payload)
-		pkt := queuedPacket{buf: buf, n: len(payload), addr: addrPortToUDPAddr(remote)}
+		pkt := queuedPacket{buf: buf, n: len(payload), addr: addr}
 		select {
 		case c.recvQueue <- pkt:
 		default:
@@ -520,7 +666,7 @@ func (c *fakeTCPConn) enqueuePayload(payload []byte, remote netip.AddrPort) {
 
 	buf := c.bufPool.Get().([]byte)
 	n := copy(buf, payload)
-	pkt := queuedPacket{buf: buf, n: n, addr: addrPortToUDPAddr(remote)}
+	pkt := queuedPacket{buf: buf, n: n, addr: addr}
 	select {
 	case c.recvQueue <- pkt:
 	default:
@@ -560,6 +706,16 @@ func (c *fakeTCPConn) cleanupExpiredSessions(now time.Time) {
 		}
 		s.mu.Unlock()
 	}
+	for k, p := range c.pendingSessions {
+		p.mu.Lock()
+		expired := p.state == stateSynReceived && now.Sub(p.lastSeen) > c.halfOpenTimeout
+		if expired {
+			c.halfOpenCount.Add(-1)
+			p.state = stateClosed
+			delete(c.pendingSessions, k)
+		}
+		p.mu.Unlock()
+	}
 }
 
 func (c *fakeTCPConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -589,6 +745,10 @@ func (c *fakeTCPConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		default:
 		}
 
+		if err := c.getFatalErr(); err != nil {
+			return 0, nil, err
+		}
+
 		var timer *time.Timer
 		var timerC <-chan time.Time
 		if !dl.IsZero() {
@@ -611,6 +771,11 @@ func (c *fakeTCPConn) ReadFrom(p []byte) (int, net.Addr, error) {
 				timer.Stop()
 			}
 			return 0, nil, net.ErrClosed
+		case <-c.fatalCh:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, nil, c.getFatalErr()
 		case <-timerC:
 			return 0, nil, os.ErrDeadlineExceeded
 		case <-dlCh:
@@ -626,18 +791,36 @@ func (c *fakeTCPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if c.isClosed() {
 		return 0, net.ErrClosed
 	}
+	if err := c.getFatalErr(); err != nil {
+		return 0, err
+	}
 
 	var s *session
 	if !c.isServer {
 		s = c.clientSession
 	} else {
-		ap, err := addrToAddrPort(addr)
-		if err != nil {
-			return 0, err
+		if sa, ok := addr.(*sessionAddr); ok {
+			key := sessionKey{localIP: sa.localIP.Unmap(), remote: sa.remote}
+			c.sessionsMu.RLock()
+			s = c.sessions[key]
+			c.sessionsMu.RUnlock()
+		} else {
+			ap, err := addrToAddrPort(addr)
+			if err != nil {
+				return 0, err
+			}
+			c.sessionsMu.RLock()
+			s = c.sessions[sessionKey{remote: ap}]
+			if s == nil {
+				for k, cand := range c.sessions {
+					if k.remote == ap {
+						s = cand
+						break
+					}
+				}
+			}
+			c.sessionsMu.RUnlock()
 		}
-		c.sessionsMu.RLock()
-		s = c.sessions[ap]
-		c.sessionsMu.RUnlock()
 		if s == nil {
 			// Session expired or unknown: silently drop and let QUIC handle recovery.
 			return len(p), nil
@@ -645,6 +828,13 @@ func (c *fakeTCPConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 
 	s.mu.Lock()
+	if s.state != stateEstablished {
+		s.mu.Unlock()
+		if c.isServer {
+			return len(p), nil
+		}
+		return 0, net.ErrClosed
+	}
 	sendSeq := s.localSeq
 	s.localSeq += uint32(len(p))
 	ack := s.ackNum
@@ -712,6 +902,7 @@ func (c *fakeTCPConn) Close() error {
 				tsOff := s.tsOffset
 				s.mu.Unlock()
 
+				_ = w.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
 				c.sendControl(w, localIP, remote.Addr(), tcpSegment{
 					SrcPort: w.LocalPort(),
 					DstPort: remote.Port(),
@@ -810,6 +1001,27 @@ func (c *fakeTCPConn) isClosed() bool {
 	default:
 		return false
 	}
+}
+
+func (c *fakeTCPConn) recordFatalError(err error) {
+	if err == nil {
+		return
+	}
+	c.fatalOnce.Do(func() {
+		c.fatalMu.Lock()
+		c.fatalErr = err
+		c.fatalMu.Unlock()
+		close(c.fatalCh)
+		for _, w := range c.wires {
+			_ = w.Close()
+		}
+	})
+}
+
+func (c *fakeTCPConn) getFatalErr() error {
+	c.fatalMu.Lock()
+	defer c.fatalMu.Unlock()
+	return c.fatalErr
 }
 
 func isTimeoutError(err error) bool {

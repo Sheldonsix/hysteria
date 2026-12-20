@@ -14,6 +14,7 @@ const (
 	defaultHalfOpenTimeout  = 15 * time.Second
 	defaultGCInterval       = 15 * time.Second
 	defaultMaxHalfOpen      = 4096
+	defaultMaxSessions      = 65536
 	defaultRecvQueueSize    = 1024
 )
 
@@ -26,6 +27,9 @@ type Options struct {
 	HandshakeTimeout time.Duration
 	// IdleTimeout limits server session inactivity before GC. Defaults to 120s.
 	IdleTimeout time.Duration
+	// MaxSessions limits total tracked server sessions (half-open + established).
+	// Defaults to 65536.
+	MaxSessions int
 	// Control is invoked on underlying raw socket and route-probe file descriptors
 	// before use (e.g. SO_BINDTODEVICE, SO_MARK).
 	Control func(fd int) error
@@ -51,6 +55,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.maxHalfOpen <= 0 {
 		o.maxHalfOpen = defaultMaxHalfOpen
+	}
+	if o.MaxSessions <= 0 {
+		o.MaxSessions = defaultMaxSessions
 	}
 	return o
 }

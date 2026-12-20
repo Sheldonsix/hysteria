@@ -1,6 +1,10 @@
 package cmd
 
 import (
+	"context"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -39,6 +43,9 @@ func runPing(v *viper.Viper, addr string) {
 }
 
 func runPingE(v *viper.Viper, addr string) (string, error) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	if err := v.ReadInConfig(); err != nil {
 		return "failed to read client config", err
 	}
@@ -57,9 +64,33 @@ func runPingE(v *viper.Viper, addr string) (string, error) {
 	mimicInst := config.startMimic()
 	defer mimicInst.Close()
 
-	c, info, err := client.NewClient(hyConfig)
-	if err != nil {
-		return "failed to initialize client", err
+	type initRes struct {
+		c    client.Client
+		info *client.HandshakeInfo
+		err  error
+	}
+	initCh := make(chan initRes, 1)
+	go func() {
+		c, info, err := client.NewClient(hyConfig)
+		initCh <- initRes{c: c, info: info, err: err}
+	}()
+
+	var c client.Client
+	var info *client.HandshakeInfo
+	select {
+	case <-ctx.Done():
+		logger.Info("received signal, shutting down gracefully")
+		go func() {
+			if r := <-initCh; r.c != nil {
+				_ = r.c.Close()
+			}
+		}()
+		return "", nil
+	case r := <-initCh:
+		if r.err != nil {
+			return "failed to initialize client", r.err
+		}
+		c, info = r.c, r.info
 	}
 	defer c.Close()
 	logger.Info("connected to server",
@@ -69,12 +100,31 @@ func runPingE(v *viper.Viper, addr string) (string, error) {
 
 	logger.Info("connecting", zap.String("addr", addr))
 	start := time.Now()
-	conn, err := c.TCP(addr)
-	if err != nil {
-		logger.Error("failed to connect", zap.Error(err), zap.String("time", time.Since(start).String()))
-		return "failed to connect", err
+	type tcpRes struct {
+		msg string
+		err error
 	}
-	defer conn.Close()
+	tcpCh := make(chan tcpRes, 1)
+	go func() {
+		conn, err := c.TCP(addr)
+		if err != nil {
+			logger.Error("failed to connect", zap.Error(err), zap.String("time", time.Since(start).String()))
+			tcpCh <- tcpRes{msg: "failed to connect", err: err}
+			return
+		}
+		_ = conn.Close()
+		tcpCh <- tcpRes{}
+	}()
+
+	select {
+	case <-ctx.Done():
+		logger.Info("received signal, shutting down gracefully")
+		return "", nil
+	case r := <-tcpCh:
+		if r.err != nil {
+			return r.msg, r.err
+		}
+	}
 
 	logger.Info("connected", zap.String("time", time.Since(start).String()))
 	return "", nil

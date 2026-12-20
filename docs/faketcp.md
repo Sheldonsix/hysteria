@@ -12,13 +12,16 @@
 | :--- | :--- |
 | **操作系统** | 仅支持 **Linux**（客户端与服务端均支持；Windows/macOS 将返回不支持错误） |
 | **内核版本** | Linux 3.2+（支持 `SOCK_RAW` + `IPPROTO_TCP`；经典 BPF `SO_ATTACH_FILTER` 若被精简内核裁剪会自动降级为用户态过滤） |
-| **运行权限** | 默认自动管理防 RST 防火墙规则需要 **`root`** 或 `CAP_NET_RAW` + `CAP_NET_ADMIN`；若设置 `disableFirewall: true` 手动管理防火墙，则仅需 `CAP_NET_RAW` |
+| **运行权限** | `SOCK_RAW` 需要 **`root`** 或 `CAP_NET_RAW`；监听 `<1024` 端口的占位 TCP bind 额外需要 `CAP_NET_BIND_SERVICE`；自动执行 `nft`/`iptables` 需要 **`root`** 或通过 systemd `AmbientCapabilities` 继承 `CAP_NET_ADMIN` |
 | **OpenWrt 防火墙** | 自动适配 `fw4`（`nftables`）与老版本 `fw3`（`iptables`/`ip6tables`），无需额外依赖外部守护进程 |
 
-非 root 用户可通过 `setcap` 授予最小权限：
-```bash
-sudo setcap cap_net_raw,cap_net_admin+ep /path/to/hysteria
-```
+> **非 root 权限说明**：直接给二进制 `setcap cap_net_raw,cap_net_admin+ep` 时，Linux 不会将非 root 进程的文件 capabilities 跨越 `execve()` 传递给外部 `nft` / `iptables` 子进程。非 root 运行推荐以下两种方式之一：
+> 1. **预先配置防火墙（推荐）**：以 `root` 提前安装好防 RST 规则并设置 `disableFirewall: true`，然后仅授予最小权限：
+>    ```bash
+>    sudo setcap cap_net_raw,cap_net_bind_service+ep /path/to/hysteria
+>    ```
+>    （若监听端口 `>= 1024` 可省略 `cap_net_bind_service`。）
+> 2. **使用 systemd `AmbientCapabilities`**：在 unit 的 `[Service]` 中配置 `AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN CAP_NET_BIND_SERVICE`（配合 `CapabilityBoundingSet`），子进程 `nft`/`iptables` 可正常继承 `CAP_NET_ADMIN`。
 
 ---
 
@@ -116,7 +119,7 @@ transport:
   type: faketcp
   faketcp:
     handshakeTimeout: 5s      # 可选，伪三次握手总超时（合法范围 1s~60s，默认 5s）
-    disableFirewall: false    # 可选，默认 false（按服务端所有解析 IP 自动防 RST，退出自动清理）
+    disableFirewall: false    # 可选，默认 false（按实际拨号的服务端 IP 动态管理防 RST，重连切换或退出时自动清理）
 
 obfs:
   type: salamander
@@ -182,12 +185,12 @@ socks5:
      - 本机其他 TCP 服务（如 Nginx / Caddy）
      - 启用中的 ACME TCP 挑战端口：例如 `acme.type: tls`（默认占用 TCP 443）不能与 `listen: :443` 共存；但 **`acme.type: http`（仅占 80）或 `acme.type: dns` 可以与 `listen: :443` 正常共存**。
 
-3. **MTU 与 GSO 自动调整**
-   - 带 Timestamps 的伪 TCP 头为 32 字节（比 UDP 头多 24 字节）。启用 FakeTCP 时，客户端和服务端会自动强制关闭 `GSO` 与 `PMTUD`（`DisableGSO: true`、`DisablePathMTUDiscovery: true`），保持 QUIC 保守载荷（~1200–1252B），防止在 PPPoE（MTU 1492）等链路上出现 IP 分片丢包。
+3. **MTU、ChromeParrot 与 GSO 自动调整**
+   - 带 Timestamps 的伪 TCP 头为 32 字节（比 UDP 头多 24 字节）。启用 FakeTCP 时，客户端和服务端会自动强制关闭 `GSO` 与 `PMTUD`（`DisableGSO: true`、`DisablePathMTUDiscovery: true`），并将两端 `InitialPacketSize` 约束为 `1200`（客户端同时关闭 `ChromeParrot`，避免其把初始包强制放大到 `1250B`），使 `IPv6 (40B) + FakeTCP (32B) + Salamander (8B) + QUIC (1200B) = 1280B` 严格落在 IPv6 最小 MTU（`1280B`）与 PPPoE（`1492B`）安全预算内。
 
 4. **OpenWrt / 老旧 Linux 专属注意事项**
-   - **OpenWrt `fw3`（`iptables`）与 `conntrack`**：老 OpenWrt 若未安装 `kmod-ipt-raw`，程序会自动回退到 `filter` 表 `OUTPUT` 链屏蔽 RST。如果路由器开启了严格的 `INVALID` 包丢弃策略导致连上后几秒断流，建议安装 `kmod-ipt-raw`（`opkg install kmod-ipt-raw`），或升级到使用 `nftables` 的 OpenWrt 22.03+（`fw4` 下 `priority -300` 无需额外 kmod）。
-   - **纯 IPv4 路由器连接双栈域名**：若服务端域名同时有 A 和 AAAA 记录，而 OpenWrt 未启用 IPv6 或未装 `ip6tables`，客户端在成功安装 IPv4 规则后会自动打印警告并跳过 IPv6 规则，不会阻断 IPv4 连接。
+   - **OpenWrt `fw3`（`iptables`）与 `conntrack`**：老 OpenWrt 若未安装 `kmod-ipt-raw`，程序会自动回退到 `filter` 表 `OUTPUT` 链屏蔽 RST 并打印警告日志。如果路由器开启了严格的 `INVALID` 包丢弃策略导致连上后几秒断流，建议安装 `kmod-ipt-raw`（`opkg install kmod-ipt-raw`），或升级到使用 `nftables` 的 OpenWrt 22.03+（`fw4` 下 `priority -300` 无需额外 kmod）。
+   - **纯 IPv4 路由器连接双栈域名**：客户端按实际解析出的单个拨号目标 IP 动态安装并引用计数回收防 RST 规则（Go 的 `ResolveUDPAddr` 在域名同时存在 A 记录时优先选择 IPv4，并在断连/DDNS 切换时自动清理旧 IP 规则）；若主机仅支持 IPv4 且目标被解析为 IPv6 地址，需确保目标域名仅保留 A 记录或本机已启用 IPv6。
    - **强制杀进程（`kill -9`）**：使用 `kill -9` 会跳过清理逻辑导致防火墙规则残留；请使用 `SIGTERM`（普通 `kill`）或 `SIGINT` 正常停止，必要时通过 `nft list tables` / `iptables -t raw -L OUTPUT` 手动清理残留规则。
 
 5. **抗审查与网络特性说明**

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -507,6 +508,12 @@ func (c *clientConfig) validateFakeTCP() error {
 
 func (c *clientConfig) fillQUICConfig(hyConfig *client.Config) error {
 	fakeTCP := c.isFakeTCP()
+	var initialPktSize uint16
+	if fakeTCP {
+		// Fit IPv6 (40B) + FakeTCP with Timestamps (32B) + Salamander salt (8B)
+		// + QUIC payload (1200B) = 1280B (IPv6 minimum MTU).
+		initialPktSize = 1200
+	}
 	hyConfig.QUICConfig = client.QUICConfig{
 		InitialStreamReceiveWindow:     c.QUIC.InitStreamReceiveWindow,
 		MaxStreamReceiveWindow:         c.QUIC.MaxStreamReceiveWindow,
@@ -515,7 +522,9 @@ func (c *clientConfig) fillQUICConfig(hyConfig *client.Config) error {
 		MaxIdleTimeout:                 c.QUIC.MaxIdleTimeout,
 		KeepAlivePeriod:                c.QUIC.KeepAlivePeriod,
 		DisablePathMTUDiscovery:        c.QUIC.DisablePathMTUDiscovery || fakeTCP,
-		DisableChromeParrot:            c.QUIC.DisableChromeParrot,
+		// ChromeParrot overrides InitialPacketSize to 1250B in quic-go, which exceeds 1280B with FakeTCP.
+		DisableChromeParrot: c.QUIC.DisableChromeParrot || fakeTCP,
+		InitialPacketSize:   initialPktSize,
 		// Mimic rewrites packets after they leave the socket, which corrupts
 		// every segment but the first of a GSO batch. FakeTCP uses raw sockets
 		// which also do not support UDP GSO.
@@ -897,6 +906,9 @@ func runClient(v *viper.Viper) {
 }
 
 func runClientE(v *viper.Viper) (string, error) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	if err := v.ReadInConfig(); err != nil {
 		return "failed to read client config", err
 	}
@@ -919,23 +931,45 @@ func runClientE(v *viper.Viper) (string, error) {
 	mimicInst := config.startMimic()
 	defer mimicInst.Close()
 
-	c, err := client.NewReconnectableClient(
-		func() (*client.Config, error) {
-			return config.configWithFakeTCPFW(fwMgr)
-		},
-		func(c client.Client, info *client.HandshakeInfo, count int) {
-			connectLog(info, count)
-			// On the client side, we start checking for updates after we successfully connect
-			// to the server, which, depending on whether lazy mode is enabled, may or may not
-			// be immediately after the client starts. We don't want the update check request
-			// to interfere with the lazy mode option.
-			if count == 1 && !disableUpdateCheck {
-				go runCheckUpdateClient(c)
+	type clientInitResult struct {
+		c   client.Client
+		err error
+	}
+	initCh := make(chan clientInitResult, 1)
+	go func() {
+		c, err := client.NewReconnectableClient(
+			func() (*client.Config, error) {
+				return config.configWithFakeTCPFW(fwMgr)
+			},
+			func(c client.Client, info *client.HandshakeInfo, count int) {
+				connectLog(info, count)
+				// On the client side, we start checking for updates after we successfully connect
+				// to the server, which, depending on whether lazy mode is enabled, may or may not
+				// be immediately after the client starts. We don't want the update check request
+				// to interfere with the lazy mode option.
+				if count == 1 && !disableUpdateCheck {
+					go runCheckUpdateClient(c)
+				}
+			}, config.Lazy,
+		)
+		initCh <- clientInitResult{c: c, err: err}
+	}()
+
+	var c client.Client
+	select {
+	case <-ctx.Done():
+		logger.Info("received signal, shutting down gracefully")
+		go func() {
+			if res := <-initCh; res.c != nil {
+				_ = res.c.Close()
 			}
-		}, config.Lazy,
-	)
-	if err != nil {
-		return "failed to initialize client", err
+		}()
+		return "", nil
+	case res := <-initCh:
+		if res.err != nil {
+			return "failed to initialize client", res.err
+		}
+		c = res.c
 	}
 	defer c.Close()
 
@@ -986,6 +1020,7 @@ func runClientE(v *viper.Viper) (string, error) {
 	}
 	var tunServer *tun.Server
 	if config.TUN != nil {
+		var err error
 		tunServer, err = newTUNServer(*config.TUN, c)
 		if err != nil {
 			return "failed to load client config", err
@@ -998,17 +1033,13 @@ func runClientE(v *viper.Viper) (string, error) {
 		})
 	}
 
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(signalChan)
-
 	runnerChan := make(chan clientModeRunnerResult, 1)
 	go func() {
 		runnerChan <- runner.Run()
 	}()
 
 	select {
-	case <-signalChan:
+	case <-ctx.Done():
 		logger.Info("received signal, shutting down gracefully")
 	case r := <-runnerChan:
 		if r.OK {
@@ -1618,63 +1649,98 @@ func (c *clientConfig) mimicServerAddrs() ([]*net.UDPAddr, error) {
 	return addrs, nil
 }
 
+type fwEntry struct {
+	refs   int
+	closer io.Closer
+	order  uint64
+}
+
 type fakeTCPFirewallManager struct {
 	disabled bool
 	setupFn  func(firewall.FakeTCPRSTRule) (io.Closer, error)
 
-	mu       sync.Mutex
-	closed   bool
-	covered  map[netip.AddrPort]struct{}
-	cleanups []io.Closer
+	mu      sync.Mutex
+	closed  bool
+	nextSeq uint64
+	entries map[netip.AddrPort]*fwEntry
 }
 
 func newFakeTCPFirewallManager(disabled bool) *fakeTCPFirewallManager {
 	return &fakeTCPFirewallManager{
 		disabled: disabled,
 		setupFn:  firewall.SetupFakeTCPBlockRST,
-		covered:  make(map[netip.AddrPort]struct{}),
+		entries:  make(map[netip.AddrPort]*fwEntry),
 	}
 }
 
-// Ensure guarantees an anti-RST firewall rule is installed for remote before dialing.
-// Subsequent calls for the same IP:port are O(1) no-ops; newly resolved DDNS IPs get
-// rules installed dynamically and all handles are cleaned up on Close.
-func (m *fakeTCPFirewallManager) Ensure(remote *net.UDPAddr) error {
+// Acquire reference-counts an anti-RST firewall rule for remote before dialing
+// and returns an idempotent release function that tears down the rule as soon
+// as no active connection references that IP:port (including failed dials and
+// rotated DDNS endpoints).
+func (m *fakeTCPFirewallManager) Acquire(remote *net.UDPAddr) (func(), error) {
 	if m == nil || m.disabled || remote == nil || remote.Port <= 0 || remote.Port > 65535 {
-		return nil
+		return func() {}, nil
 	}
 	ip, ok := netip.AddrFromSlice(remote.IP)
 	if !ok {
-		return fmt.Errorf("invalid server IP %v for faketcp firewall", remote.IP)
+		return nil, fmt.Errorf("invalid server IP %v for faketcp firewall", remote.IP)
 	}
 	key := netip.AddrPortFrom(ip.Unmap(), uint16(remote.Port))
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
-		return net.ErrClosed
+		m.mu.Unlock()
+		return nil, net.ErrClosed
 	}
-	if _, exists := m.covered[key]; exists {
-		return nil
+	entry := m.entries[key]
+	if entry != nil {
+		entry.refs++
+	} else {
+		c, err := m.setupFn(firewall.FakeTCPRSTRule{
+			IsServer: false,
+			IPs:      []net.IP{net.IP(key.Addr().AsSlice())},
+			Port:     key.Port(),
+			Warn: func(msg string, warnErr error) {
+				if logger != nil {
+					logger.Warn(msg, zap.Error(warnErr))
+				}
+			},
+		})
+		if err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		m.nextSeq++
+		entry = &fwEntry{refs: 1, closer: c, order: m.nextSeq}
+		m.entries[key] = entry
 	}
-	c, err := m.setupFn(firewall.FakeTCPRSTRule{
-		IsServer: false,
-		IPs:      []net.IP{net.IP(key.Addr().AsSlice())},
-		Port:     key.Port(),
-		Warn: func(msg string, warnErr error) {
-			if logger != nil {
-				logger.Warn(msg, zap.Error(warnErr))
+	m.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			if m.closed {
+				m.mu.Unlock()
+				return
 			}
-		},
-	})
-	if err != nil {
-		return err
-	}
-	m.covered[key] = struct{}{}
-	if c != nil {
-		m.cleanups = append(m.cleanups, c)
-	}
-	return nil
+			cur := m.entries[key]
+			if cur != entry {
+				m.mu.Unlock()
+				return
+			}
+			cur.refs--
+			var toClose io.Closer
+			if cur.refs <= 0 {
+				delete(m.entries, key)
+				toClose = cur.closer
+			}
+			m.mu.Unlock()
+			if toClose != nil {
+				_ = toClose.Close()
+			}
+		})
+	}, nil
 }
 
 func (m *fakeTCPFirewallManager) Close() error {
@@ -1687,13 +1753,50 @@ func (m *fakeTCPFirewallManager) Close() error {
 		return nil
 	}
 	m.closed = true
-	cleanups := m.cleanups
-	m.cleanups = nil
-	m.covered = nil
+	entries := make([]*fwEntry, 0, len(m.entries))
+	for _, e := range m.entries {
+		entries = append(entries, e)
+	}
+	m.entries = nil
 	m.mu.Unlock()
 
-	for i := len(cleanups) - 1; i >= 0; i-- {
-		_ = cleanups[i].Close()
+	slices.SortFunc(entries, func(a, b *fwEntry) int {
+		return cmp.Compare(b.order, a.order)
+	})
+	var errs []error
+	for _, e := range entries {
+		if e.closer != nil {
+			if err := e.closer.Close(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+type fwBoundPacketConn struct {
+	net.PacketConn
+	release func()
+}
+
+func (c *fwBoundPacketConn) Close() error {
+	err := c.PacketConn.Close()
+	if c.release != nil {
+		c.release()
+	}
+	return err
+}
+
+func (c *fwBoundPacketConn) SetReadBuffer(bytes int) error {
+	if s, ok := c.PacketConn.(interface{ SetReadBuffer(int) error }); ok {
+		return s.SetReadBuffer(bytes)
+	}
+	return nil
+}
+
+func (c *fwBoundPacketConn) SetWriteBuffer(bytes int) error {
+	if s, ok := c.PacketConn.(interface{ SetWriteBuffer(int) error }); ok {
+		return s.SetWriteBuffer(bytes)
 	}
 	return nil
 }
@@ -1704,12 +1807,23 @@ type fakeTCPFWConnFactory struct {
 }
 
 func (f *fakeTCPFWConnFactory) New(addr net.Addr) (net.PacketConn, error) {
+	release := func() {}
 	if udpAddr, ok := addr.(*net.UDPAddr); ok {
-		if err := f.fw.Ensure(udpAddr); err != nil {
+		var err error
+		release, err = f.fw.Acquire(udpAddr)
+		if err != nil {
 			return nil, fmt.Errorf("failed to setup faketcp firewall for %s: %w", udpAddr, err)
 		}
 	}
-	return f.inner.New(addr)
+	conn, err := f.inner.New(addr)
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return &fwBoundPacketConn{
+		PacketConn: conn,
+		release:    release,
+	}, nil
 }
 
 func (c *clientConfig) configWithFakeTCPFW(fw *fakeTCPFirewallManager) (*client.Config, error) {

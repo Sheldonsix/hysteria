@@ -395,7 +395,7 @@ func TestSetupFakeTCPBlockRSTNFTablesClientMultiIPAndOpenWrtIPv6Degrade(t *testi
 }
 
 func TestSetupFakeTCPBlockRSTIPTablesRawToFilterFallback(t *testing.T) {
-	// Simulate stripped OpenWrt without kmod-ipt-raw: -t raw fails, must fall back to -t filter.
+	// Simulate stripped OpenWrt without kmod-ipt-raw: -t raw fails, must fall back to -t filter AND warn.
 	runner := &predRunner{
 		paths: map[string]bool{"iptables": true},
 		failIf: func(_ string, args []string) error {
@@ -406,14 +406,17 @@ func TestSetupFakeTCPBlockRSTIPTablesRawToFilterFallback(t *testing.T) {
 		},
 	}
 
+	var warnMsg string
 	cleanup, err := setupFakeTCPBlockRSTWithRunner(runner, FakeTCPRSTRule{
 		IsServer:   true,
 		IPs:        []net.IP{net.ParseIP("192.0.2.5")},
 		Port:       443,
 		EnableIPv4: true,
 		EnableIPv6: false,
+		Warn:       func(msg string, _ error) { warnMsg = msg },
 	})
 	require.NoError(t, err)
+	require.Contains(t, warnMsg, "filter table")
 
 	// First attempt is -t raw, second is -t filter fallback.
 	require.Len(t, runner.cmds, 2)
@@ -424,6 +427,35 @@ func TestSetupFakeTCPBlockRSTIPTablesRawToFilterFallback(t *testing.T) {
 	require.NoError(t, cleanup.Close())
 	require.Len(t, runner.cmds, 3)
 	require.Contains(t, strings.Join(runner.cmds[2], " "), "-t filter -D OUTPUT -s 192.0.2.5 -p tcp --sport 443 --tcp-flags RST RST -j DROP")
+}
+
+func TestSetupFakeTCPBlockRSTNFTablesTagAndCloseErrorJoin(t *testing.T) {
+	t.Setenv(firewallBackendEnv, "nftables")
+	t.Setenv(firewallTagEnv, "SVC-01!")
+
+	delErr := errors.New("delete failed")
+	runner := &predRunner{
+		paths: map[string]bool{"nft": true},
+		failIf: func(_ string, args []string) error {
+			if len(args) >= 2 && args[0] == "delete" && args[1] == "table" {
+				return delErr
+			}
+			return nil
+		},
+	}
+
+	cleanup, err := setupFakeTCPBlockRSTWithRunner(runner, FakeTCPRSTRule{
+		IsServer:   true,
+		Port:       443,
+		EnableIPv4: true,
+		EnableIPv6: false,
+	})
+	require.NoError(t, err)
+	tableName := runner.cmds[0][4]
+	require.True(t, strings.HasPrefix(tableName, "hysteria_ftcp_svc01_"), "got table %s", tableName)
+
+	err = cleanup.Close()
+	require.ErrorIs(t, err, delErr)
 }
 
 func TestSetupFakeTCPBlockRSTIPTablesRawPreferredAndServerRollback(t *testing.T) {

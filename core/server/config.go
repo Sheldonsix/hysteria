@@ -134,6 +134,7 @@ type QUICConfig struct {
 	DisablePathMTUDiscovery        bool // The server may still override this to true on unsupported platforms.
 	DisableGSO                     bool
 	DisableStatelessReset          bool
+	InitialPacketSize              uint16
 }
 
 type CongestionConfig struct {

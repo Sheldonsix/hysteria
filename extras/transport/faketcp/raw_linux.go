@@ -48,12 +48,12 @@ func Dial(remoteAddr *net.UDPAddr, opts Options) (net.PacketConn, error) {
 		}
 	}
 
-	dummyFD, localPort, err := reserveTCPPort(domain, netip.Addr{}, 0)
+	dummyFD, localPort, err := reserveTCPPort(domain, localIP, 0)
 	if err != nil {
 		return nil, fmt.Errorf("faketcp: failed to reserve local port: %w", err)
 	}
 
-	wire, err := newLinuxRawWire(domain, netip.Addr{}, localPort, remotePort, false, dummyFD, opts.Control)
+	wire, err := newLinuxRawWire(domain, localIP, localPort, remotePort, false, dummyFD, opts.Control)
 	if err != nil {
 		_ = unix.Close(dummyFD)
 		return nil, err
@@ -263,7 +263,7 @@ func (w *linuxRawWire) ReadPacket(buf []byte) (rawPacket, error) {
 			return rawPacket{}, err
 		}
 		if readErr != nil {
-			if readErr == unix.EINTR {
+			if isTransientRecvError(readErr) {
 				continue
 			}
 			return rawPacket{}, readErr
@@ -617,4 +617,13 @@ func wrapPermError(op string, err error) error {
 
 func isIPv6Unsupported(err error) bool {
 	return errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EPROTONOSUPPORT) || errors.Is(err, unix.EADDRNOTAVAIL)
+}
+
+func isTransientRecvError(err error) bool {
+	return err == unix.EINTR ||
+		err == unix.ENOBUFS ||
+		err == unix.ENOMEM ||
+		err == unix.ECONNREFUSED ||
+		err == unix.EHOSTUNREACH ||
+		err == unix.ENETUNREACH
 }

@@ -507,6 +507,11 @@ func (c *serverConfig) fillConn(hyConfig *server.Config) error {
 				Port:       uint16(boundPort),
 				EnableIPv4: enableV4,
 				EnableIPv6: enableV6,
+				Warn: func(msg string, warnErr error) {
+					if logger != nil {
+						logger.Warn(msg, zap.Error(warnErr))
+					}
+				},
 			})
 			if err != nil {
 				_ = ftConn.Close()
@@ -1368,6 +1373,12 @@ func genZeroSSLEAB(email string) (*acme.EAB, error) {
 
 func (c *serverConfig) fillQUICConfig(hyConfig *server.Config) error {
 	fakeTCP := c.isFakeTCP()
+	var initialPktSize uint16
+	if fakeTCP {
+		// Fit IPv6 (40B) + FakeTCP with Timestamps (32B) + Salamander salt (8B)
+		// + QUIC payload (1200B) = 1280B (IPv6 minimum MTU).
+		initialPktSize = 1200
+	}
 	hyConfig.QUICConfig = server.QUICConfig{
 		InitialStreamReceiveWindow:     c.QUIC.InitStreamReceiveWindow,
 		MaxStreamReceiveWindow:         c.QUIC.MaxStreamReceiveWindow,
@@ -1377,6 +1388,7 @@ func (c *serverConfig) fillQUICConfig(hyConfig *server.Config) error {
 		MaxIncomingStreams:             c.QUIC.MaxIncomingStreams,
 		DisablePathMTUDiscovery:        c.QUIC.DisablePathMTUDiscovery || fakeTCP,
 		DisableStatelessReset:          c.QUIC.DisableStatelessReset,
+		InitialPacketSize:              initialPktSize,
 		// See the client side: Mimic and FakeTCP are mutually exclusive with UDP GSO.
 		DisableGSO: c.Mimic.Enabled || fakeTCP,
 	}
@@ -1679,7 +1691,6 @@ func (c *serverConfig) fillTrafficLogger(hyConfig *server.Config) error {
 	if c.TrafficStats.Listen != "" {
 		tss := trafficlogger.NewTrafficStatsServer(c.TrafficStats.Secret)
 		hyConfig.TrafficLogger = tss
-		go runTrafficStatsServer(c.TrafficStats.Listen, tss)
 	}
 	return nil
 }
@@ -1826,20 +1837,29 @@ func (c *serverConfig) fillMasqHandler(hyConfig *server.Config) error {
 		if c.Masquerade.ListenHTTP != "" && c.Masquerade.ListenHTTPS == "" {
 			return configError{Field: "masquerade.listenHTTPS", Err: errors.New("having only HTTP server without HTTPS is not supported")}
 		}
-		s := masq.MasqTCPServer{
-			QUICPort:  extractPortFromAddr(hyConfig.Conn.LocalAddr().String()),
-			HTTPSPort: extractPortFromAddr(c.Masquerade.ListenHTTPS),
-			Handler:   &masqHandlerLogWrapper{H: handler, QUIC: false},
-			TLSConfig: &tls.Config{
-				Certificates:             hyConfig.TLSConfig.Certificates,
-				GetCertificate:           hyConfig.TLSConfig.GetCertificate,
-				EncryptedClientHelloKeys: hyConfig.TLSConfig.ECHKeys,
-			},
-			ForceHTTPS: c.Masquerade.ForceHTTPS,
-		}
-		go runMasqTCPServer(&s, c.Masquerade.ListenHTTP, c.Masquerade.ListenHTTPS)
 	}
 	return nil
+}
+
+func (c *serverConfig) buildMasqTCPServer(hyConfig *server.Config) *masq.MasqTCPServer {
+	if c.Masquerade.ListenHTTP == "" && c.Masquerade.ListenHTTPS == "" {
+		return nil
+	}
+	var handler http.Handler
+	if w, ok := hyConfig.MasqHandler.(*masqHandlerLogWrapper); ok {
+		handler = w.H
+	}
+	return &masq.MasqTCPServer{
+		QUICPort:  extractPortFromAddr(hyConfig.Conn.LocalAddr().String()),
+		HTTPSPort: extractPortFromAddr(c.Masquerade.ListenHTTPS),
+		Handler:   &masqHandlerLogWrapper{H: handler, QUIC: false},
+		TLSConfig: &tls.Config{
+			Certificates:             hyConfig.TLSConfig.Certificates,
+			GetCertificate:           hyConfig.TLSConfig.GetCertificate,
+			EncryptedClientHelloKeys: hyConfig.TLSConfig.ECHKeys,
+		},
+		ForceHTTPS: c.Masquerade.ForceHTTPS,
+	}
 }
 
 // Config validates the fields and returns a ready-to-use Hysteria server config
@@ -1889,6 +1909,9 @@ func runServer(v *viper.Viper) {
 }
 
 func runServerE(v *viper.Viper) (string, error) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	if err := v.ReadInConfig(); err != nil {
 		return "failed to read server config", err
 	}
@@ -1908,6 +1931,12 @@ func runServerE(v *viper.Viper) (string, error) {
 		if hyConfig.Cleanup != nil {
 			_ = hyConfig.Cleanup.Close()
 		}
+	}
+
+	if ctx.Err() != nil {
+		cleanupOnEarlyFail()
+		logger.Info("received signal, shutting down gracefully")
+		return "", nil
 	}
 
 	mimicInst, err := mimic.Start(
@@ -1932,11 +1961,39 @@ func runServerE(v *viper.Viper) (string, error) {
 		cleanupOnEarlyFail()
 		return "failed to initialize server", err
 	}
+	closeServer := sync.OnceValue(s.Close)
 	defer func() {
-		if cerr := s.Close(); cerr != nil {
+		if cerr := closeServer(); cerr != nil {
 			logger.Error("failed to shut down server cleanly", zap.Error(cerr))
 		}
 	}()
+
+	if ctx.Err() != nil {
+		logger.Info("received signal, shutting down gracefully")
+		return "", nil
+	}
+
+	type bgResult struct {
+		msg string
+		err error
+	}
+	bgErrChan := make(chan bgResult, 3)
+	if config.TrafficStats.Listen != "" {
+		if tss, ok := hyConfig.TrafficLogger.(http.Handler); ok {
+			go func() {
+				if err := runTrafficStatsServer(config.TrafficStats.Listen, tss); err != nil {
+					bgErrChan <- bgResult{msg: "failed to serve traffic stats", err: err}
+				}
+			}()
+		}
+	}
+	if masqSrv := config.buildMasqTCPServer(hyConfig); masqSrv != nil {
+		go func() {
+			if err := runMasqTCPServer(masqSrv, config.Masquerade.ListenHTTP, config.Masquerade.ListenHTTPS); err != nil {
+				bgErrChan <- bgResult{msg: "failed to serve masquerade HTTP(S)", err: err}
+			}
+		}()
+	}
 
 	if config.Listen != "" {
 		logger.Info("server up and running", zap.String("listen", config.Listen))
@@ -1948,19 +2005,15 @@ func runServerE(v *viper.Viper) (string, error) {
 		go runCheckUpdateServer()
 	}
 
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(signalChan)
-
 	serveErrChan := make(chan error, 1)
 	go func() {
 		serveErrChan <- s.Serve()
 	}()
 
 	select {
-	case <-signalChan:
+	case <-ctx.Done():
 		logger.Info("received signal, shutting down gracefully")
-		if err := s.Close(); err != nil {
+		if err := closeServer(); err != nil {
 			logger.Error("failed to shut down server cleanly", zap.Error(err))
 		}
 		if err := <-serveErrChan; err != nil {
@@ -1970,18 +2023,20 @@ func runServerE(v *viper.Viper) (string, error) {
 		if err != nil {
 			return "failed to serve", err
 		}
+	case bg := <-bgErrChan:
+		if bg.err != nil {
+			return bg.msg, bg.err
+		}
 	}
 	return "", nil
 }
 
-func runTrafficStatsServer(listen string, handler http.Handler) {
+func runTrafficStatsServer(listen string, handler http.Handler) error {
 	logger.Info("traffic stats server up and running", zap.String("listen", listen))
-	if err := correctnet.HTTPListenAndServe(listen, handler); err != nil {
-		logger.Fatal("failed to serve traffic stats", zap.Error(err))
-	}
+	return correctnet.HTTPListenAndServe(listen, handler)
 }
 
-func runMasqTCPServer(s *masq.MasqTCPServer, httpAddr, httpsAddr string) {
+func runMasqTCPServer(s *masq.MasqTCPServer, httpAddr, httpsAddr string) error {
 	errChan := make(chan error, 2)
 	if httpAddr != "" {
 		go func() {
@@ -1995,10 +2050,7 @@ func runMasqTCPServer(s *masq.MasqTCPServer, httpAddr, httpsAddr string) {
 			errChan <- s.ListenAndServeHTTPS(httpsAddr)
 		}()
 	}
-	err := <-errChan
-	if err != nil {
-		logger.Fatal("failed to serve masquerade HTTP(S)", zap.Error(err))
-	}
+	return <-errChan
 }
 
 func geoDownloadFunc(filename, url string) {

@@ -379,6 +379,7 @@ func TestServerFakeTCPValidationAndQUICFlags(t *testing.T) {
 		assert.NoError(t, c.fillQUICConfig(hyCfg))
 		assert.True(t, hyCfg.QUICConfig.DisableGSO)
 		assert.True(t, hyCfg.QUICConfig.DisablePathMTUDiscovery)
+		assert.Equal(t, uint16(1200), hyCfg.QUICConfig.InitialPacketSize)
 	})
 
 	t.Run("rejects unsupported transport type", func(t *testing.T) {
@@ -490,4 +491,26 @@ func TestServerFakeTCPValidationAndQUICFlags(t *testing.T) {
 		}
 		assert.NoError(t, cLegacyOK.validateTransport(nil))
 	})
+}
+
+func TestServerConfigDoesNotStartBackgroundServers(t *testing.T) {
+	// Using invalid listen addresses for trafficStats and masquerade proves Config()
+	// does not bind ports or spawn logger.Fatal goroutines.
+	c := serverConfig{
+		TrafficStats: serverConfigTrafficStats{
+			Listen: "invalid-listen-addr",
+			Secret: "s3cr3t",
+		},
+		Masquerade: serverConfigMasquerade{
+			Type:        "string",
+			String:      serverConfigMasqueradeString{Content: "ok"},
+			ListenHTTP:  "127.0.0.1:18080",
+			ListenHTTPS: "127.0.0.1:18443",
+		},
+	}
+	hyCfg := &server.Config{}
+	assert.NoError(t, c.fillTrafficLogger(hyCfg))
+	assert.NotNil(t, hyCfg.TrafficLogger)
+	assert.NoError(t, c.fillMasqHandler(hyCfg))
+	assert.NotNil(t, hyCfg.MasqHandler)
 }

@@ -212,6 +212,7 @@ func TestTCPChecksumKnownVector(t *testing.T) {
 
 	csum, err := tcpChecksum(src, dst, seg)
 	require.NoError(t, err)
+	assert.Equal(t, uint16(0xfc04), csum)
 	binary.BigEndian.PutUint16(seg[16:18], csum)
 
 	// Re-computing over segment containing checksum must yield 0.

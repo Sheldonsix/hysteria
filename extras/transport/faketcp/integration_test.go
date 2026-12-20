@@ -54,21 +54,22 @@ func generateSelfSignedCert(t *testing.T) tls.Certificate {
 }
 
 func TestIntegrationHysteriaOverFakeTCP(t *testing.T) {
-	for _, withObfs := range []bool{false, true} {
-		name := "plain"
-		if withObfs {
-			name = "with_salamander_obfs"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, obfsMode := range []string{"plain", "salamander", "gecko"} {
+		t.Run(obfsMode, func(t *testing.T) {
 			cert := generateSelfSignedCert(t)
 			cIP := netip.MustParseAddr("192.0.2.50")
 			sIP := netip.MustParseAddr("198.51.100.50")
 			cw, sw := newMemWirePair(cIP, sIP, 45678, 443, false)
 
 			var srvPktConn net.PacketConn = listenWithWires([]packetWire{sw}, sw.LocalAddr(), true, false, Options{})
-			if withObfs {
+			switch obfsMode {
+			case "salamander":
 				var err error
 				srvPktConn, err = obfs.WrapPacketConnSalamander(srvPktConn, []byte("faketcp-test-psk"))
+				require.NoError(t, err)
+			case "gecko":
+				var err error
+				srvPktConn, err = obfs.WrapPacketConnGecko(srvPktConn, obfs.GeckoOptions{Password: []byte("faketcp-test-psk")})
 				require.NoError(t, err)
 			}
 
@@ -79,6 +80,7 @@ func TestIntegrationHysteriaOverFakeTCP(t *testing.T) {
 				QUICConfig: server.QUICConfig{
 					DisableGSO:              true,
 					DisablePathMTUDiscovery: true,
+					InitialPacketSize:       1200,
 				},
 				Conn:          srvPktConn,
 				Authenticator: &auth.PasswordAuthenticator{Password: "secret123"},
@@ -92,8 +94,12 @@ func TestIntegrationHysteriaOverFakeTCP(t *testing.T) {
 			var cliPktConn net.PacketConn
 			cliPktConn, err = dialWithWire(cw, cIP, netip.AddrPortFrom(sIP, 443), Options{HandshakeTimeout: 2 * time.Second})
 			require.NoError(t, err)
-			if withObfs {
+			switch obfsMode {
+			case "salamander":
 				cliPktConn, err = obfs.WrapPacketConnSalamander(cliPktConn, []byte("faketcp-test-psk"))
+				require.NoError(t, err)
+			case "gecko":
+				cliPktConn, err = obfs.WrapPacketConnGecko(cliPktConn, obfs.GeckoOptions{Password: []byte("faketcp-test-psk")})
 				require.NoError(t, err)
 			}
 
@@ -108,6 +114,8 @@ func TestIntegrationHysteriaOverFakeTCP(t *testing.T) {
 				QUICConfig: client.QUICConfig{
 					DisableGSO:              true,
 					DisablePathMTUDiscovery: true,
+					DisableChromeParrot:     true,
+					InitialPacketSize:       1200,
 				},
 			})
 			require.NoError(t, err)

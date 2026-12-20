@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -62,6 +63,9 @@ func runSpeedtest(v *viper.Viper, sizeBased bool) {
 }
 
 func runSpeedtestE(v *viper.Viper, sizeBased bool) (string, error) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	if err := v.ReadInConfig(); err != nil {
 		return "failed to read client config", err
 	}
@@ -80,19 +84,39 @@ func runSpeedtestE(v *viper.Viper, sizeBased bool) (string, error) {
 	mimicInst := config.startMimic()
 	defer mimicInst.Close()
 
-	c, info, err := client.NewClient(hyConfig)
-	if err != nil {
-		return "failed to initialize client", err
+	type initRes struct {
+		c    client.Client
+		info *client.HandshakeInfo
+		err  error
+	}
+	initCh := make(chan initRes, 1)
+	go func() {
+		c, info, err := client.NewClient(hyConfig)
+		initCh <- initRes{c: c, info: info, err: err}
+	}()
+
+	var c client.Client
+	var info *client.HandshakeInfo
+	select {
+	case <-ctx.Done():
+		logger.Info("received signal, shutting down gracefully")
+		go func() {
+			if r := <-initCh; r.c != nil {
+				_ = r.c.Close()
+			}
+		}()
+		return "", nil
+	case r := <-initCh:
+		if r.err != nil {
+			return "failed to initialize client", r.err
+		}
+		c, info = r.c, r.info
 	}
 	defer c.Close()
 	logger.Info("connected to server",
 		zap.String("addr", info.ServerAddr.String()),
 		zap.Bool("udpEnabled", info.UDPEnabled),
 		zap.Uint64("tx", info.Tx))
-
-	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(signalChan)
 
 	type testResult struct {
 		msg string
@@ -116,7 +140,7 @@ func runSpeedtestE(v *viper.Viper, sizeBased bool) (string, error) {
 	}()
 
 	select {
-	case <-signalChan:
+	case <-ctx.Done():
 		logger.Info("received signal, shutting down gracefully")
 	case res := <-runChan:
 		if res.err != nil {

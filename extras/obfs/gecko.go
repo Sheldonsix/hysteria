@@ -49,7 +49,14 @@ func WrapPacketConnGecko(conn net.PacketConn, opts GeckoOptions) (net.PacketConn
 	if err != nil {
 		return nil, err
 	}
-	return newGeckoPacketConn(inner, minPkt, maxPkt), nil
+	g := newGeckoPacketConn(inner, minPkt, maxPkt)
+	if u, ok := inner.(udpLikePacketConn); ok {
+		return &geckoPacketConnUDP{
+			geckoPacketConn: g,
+			udpConn:         u,
+		}, nil
+	}
+	return g, nil
 }
 
 type reassemblyKey struct {
@@ -317,25 +324,21 @@ func (g *geckoPacketConn) SetWriteDeadline(t time.Time) error {
 	return g.inner.SetWriteDeadline(t)
 }
 
-// --- UDP-flavor passthrough ---
+// --- UDP-flavor passthrough wrapper ---
 
-func (g *geckoPacketConn) SyscallConn() (syscall.RawConn, error) {
-	if u, ok := g.inner.(udpLikePacketConn); ok {
-		return u.SyscallConn()
-	}
-	return nil, errors.ErrUnsupported
+type geckoPacketConnUDP struct {
+	*geckoPacketConn
+	udpConn udpLikePacketConn
 }
 
-func (g *geckoPacketConn) SetReadBuffer(bytes int) error {
-	if u, ok := g.inner.(udpLikePacketConn); ok {
-		return u.SetReadBuffer(bytes)
-	}
-	return errors.ErrUnsupported
+func (g *geckoPacketConnUDP) SyscallConn() (syscall.RawConn, error) {
+	return g.udpConn.SyscallConn()
 }
 
-func (g *geckoPacketConn) SetWriteBuffer(bytes int) error {
-	if u, ok := g.inner.(udpLikePacketConn); ok {
-		return u.SetWriteBuffer(bytes)
-	}
-	return errors.ErrUnsupported
+func (g *geckoPacketConnUDP) SetReadBuffer(bytes int) error {
+	return g.udpConn.SetReadBuffer(bytes)
+}
+
+func (g *geckoPacketConnUDP) SetWriteBuffer(bytes int) error {
+	return g.udpConn.SetWriteBuffer(bytes)
 }

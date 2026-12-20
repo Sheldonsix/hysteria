@@ -2,7 +2,6 @@ package obfs
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"math/rand"
 	"net"
@@ -560,26 +559,24 @@ func TestGeckoPaddingWithinBounds(t *testing.T) {
 // Compile-time interface assertions.
 var (
 	_ net.PacketConn    = (*geckoPacketConn)(nil)
-	_ udpLikePacketConn = (*geckoPacketConn)(nil)
+	_ udpLikePacketConn = (*geckoPacketConnUDP)(nil)
 )
 
-// Sanity: errors.ErrUnsupported is what we return when inner isn't UDP-like.
-func TestGeckoNonUDPInnerReturnsUnsupported(t *testing.T) {
+// Non-UDP inner connections must NOT expose SyscallConn(), otherwise quic-go
+// calls it during wrapConn() and fails initialization.
+func TestGeckoNonUDPInnerDoesNotExposeSyscallConn(t *testing.T) {
 	aAddr, bAddr := makeAddrs()
 	a, _ := newMemPipe(aAddr, bAddr)
 	defer a.Close()
 
-	g := mustWrapGecko(t, a, "test").(*geckoPacketConn)
+	g := mustWrapGecko(t, a, "test")
 	defer g.Close()
 
-	if _, err := g.SyscallConn(); !errors.Is(err, errors.ErrUnsupported) {
-		t.Fatalf("SyscallConn err = %v, want ErrUnsupported", err)
+	if _, ok := g.(interface{ SyscallConn() (syscall.RawConn, error) }); ok {
+		t.Fatal("gecko conn wrapping non-UDP PacketConn must not expose SyscallConn")
 	}
-	if err := g.SetReadBuffer(1 << 20); !errors.Is(err, errors.ErrUnsupported) {
-		t.Fatalf("SetReadBuffer err = %v, want ErrUnsupported", err)
-	}
-	if err := g.SetWriteBuffer(1 << 20); !errors.Is(err, errors.ErrUnsupported) {
-		t.Fatalf("SetWriteBuffer err = %v, want ErrUnsupported", err)
+	if _, ok := g.(udpLikePacketConn); ok {
+		t.Fatal("gecko conn wrapping non-UDP PacketConn must not satisfy udpLikePacketConn")
 	}
 }
 

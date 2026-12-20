@@ -2,6 +2,7 @@ package faketcp
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -411,7 +412,7 @@ func TestSeqProgressionWrapAroundAndOutOfOrderAck(t *testing.T) {
 	cli.clientSession.localSeq = 0xfffffff8
 	cli.clientSession.mu.Unlock()
 
-	srvKey := netip.AddrPortFrom(cIP, 40006)
+	srvKey := sessionKey{localIP: sIP, remote: netip.AddrPortFrom(cIP, 40006)}
 	srv.sessionsMu.RLock()
 	srvSess := srv.sessions[srvKey]
 	srv.sessionsMu.RUnlock()
@@ -476,7 +477,16 @@ func TestSpoofedRSTAndFINResilienceAndReconnect(t *testing.T) {
 	cli, err := dialWithWire(cw, cIP, netip.AddrPortFrom(sIP, 443), Options{HandshakeTimeout: 2 * time.Second})
 	require.NoError(t, err)
 
-	// Send spoofed RST and spoofed FIN (bad Ack) to server; session must survive.
+	// Send spoofed RST and spoofed FIN (deterministically outside finAckWindow) to server; session must survive.
+	srvKey := sessionKey{localIP: sIP, remote: netip.AddrPortFrom(cIP, 40007)}
+	srv.sessionsMu.RLock()
+	srvSess := srv.sessions[srvKey]
+	srv.sessionsMu.RUnlock()
+	require.NotNil(t, srvSess)
+	srvSess.mu.Lock()
+	badAck := srvSess.localSeq - (finAckWindow + 0x10000)
+	srvSess.mu.Unlock()
+
 	tmp := make([]byte, packetBufSize)
 	rstRaw, err := encodeSegment(tmp, tcpSegment{
 		SrcPort: 40007, DstPort: 443, Seq: 999, Flags: flagRST,
@@ -485,7 +495,7 @@ func TestSpoofedRSTAndFINResilienceAndReconnect(t *testing.T) {
 	sw.in <- rawPacket{LocalIP: sIP, RemoteIP: cIP, Payload: append([]byte(nil), rstRaw...)}
 
 	badFinRaw, err := encodeSegment(tmp, tcpSegment{
-		SrcPort: 40007, DstPort: 443, Seq: 999, Ack: 0xdeadbeef, Flags: flagFIN | flagACK,
+		SrcPort: 40007, DstPort: 443, Seq: 999, Ack: badAck, Flags: flagFIN | flagACK,
 	}, cIP, sIP, false, false)
 	require.NoError(t, err)
 	sw.in <- rawPacket{LocalIP: sIP, RemoteIP: cIP, Payload: append([]byte(nil), badFinRaw...)}
@@ -613,4 +623,324 @@ func TestDeadlineQueueFullAndNoGoroutineLeak(t *testing.T) {
 		runtime.GC()
 		return runtime.NumGoroutine() <= baseGoroutines+1
 	}, 2*time.Second, 20*time.Millisecond)
+}
+
+type failingWire struct {
+	*memWire
+	injectErr   chan error
+	writeDeadln atomic.Int64
+}
+
+func (f *failingWire) ReadPacket(buf []byte) (rawPacket, error) {
+	if f.injectErr != nil {
+		select {
+		case err := <-f.injectErr:
+			return rawPacket{}, err
+		default:
+		}
+	}
+	return f.memWire.ReadPacket(buf)
+}
+
+func (f *failingWire) SetWriteDeadline(t time.Time) error {
+	if t.IsZero() {
+		f.writeDeadln.Store(0)
+	} else {
+		f.writeDeadln.Store(t.UnixNano())
+	}
+	return nil
+}
+
+func TestReadLoopFatalErrorPropagatesAndCloseDoesNotDeadlock(t *testing.T) {
+	cIP := netip.MustParseAddr("192.0.2.20")
+	sIP := netip.MustParseAddr("198.51.100.20")
+	cw, swBase := newMemWirePair(cIP, sIP, 40020, 443, false)
+	defer cw.Close()
+
+	sw := &failingWire{memWire: swBase, injectErr: make(chan error, 1)}
+	srv := listenWithWires([]packetWire{sw}, sw.LocalAddr(), true, false, Options{})
+	defer srv.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 128)
+		_, _, err := srv.ReadFrom(buf)
+		errCh <- err
+	}()
+
+	// Wait briefly so ReadFrom is blocked in select, then inject fatal wire error
+	// and expire memWire's read deadline so readLoop wakes and observes boom.
+	time.Sleep(20 * time.Millisecond)
+	boom := errors.New("injected fatal socket failure")
+	sw.injectErr <- boom
+	require.NoError(t, swBase.SetReadDeadline(time.Now().Add(-time.Millisecond)))
+
+	assert.ErrorIs(t, <-errCh, boom)
+
+	_, werr := srv.WriteTo([]byte("x"), addrPortToUDPAddr(netip.AddrPortFrom(cIP, 40020)))
+	assert.ErrorIs(t, werr, boom)
+
+	require.NoError(t, srv.Close())
+}
+
+func TestSpoofedLargeSeqJumpIgnored(t *testing.T) {
+	cIP := netip.MustParseAddr("192.0.2.21")
+	sIP := netip.MustParseAddr("198.51.100.21")
+	cw, sw := newMemWirePair(cIP, sIP, 40021, 443, false)
+
+	srv := listenWithWires([]packetWire{sw}, sw.LocalAddr(), true, false, Options{})
+	defer srv.Close()
+
+	cli, err := dialWithWire(cw, cIP, netip.AddrPortFrom(sIP, 443), Options{HandshakeTimeout: 2 * time.Second})
+	require.NoError(t, err)
+	defer cli.Close()
+
+	srvKey := sessionKey{localIP: sIP, remote: netip.AddrPortFrom(cIP, 40021)}
+	srv.sessionsMu.RLock()
+	srvSess := srv.sessions[srvKey]
+	srv.sessionsMu.RUnlock()
+	require.NotNil(t, srvSess)
+
+	srvSess.mu.Lock()
+	origAck := srvSess.ackNum
+	srvSess.mu.Unlock()
+
+	// Inject spoofed packet with +0x70000000 sequence jump.
+	tmp := make([]byte, packetBufSize)
+	spoofRaw, err := encodeSegment(tmp, tcpSegment{
+		SrcPort: 40021,
+		DstPort: 443,
+		Seq:     origAck + 0x70000000,
+		Ack:     1,
+		Flags:   flagPSH | flagACK,
+		Payload: []byte("spoof"),
+	}, cIP, sIP, false, false)
+	require.NoError(t, err)
+	sw.in <- rawPacket{LocalIP: sIP, RemoteIP: cIP, Payload: append([]byte(nil), spoofRaw...)}
+
+	// Valid packet afterwards must still work and server ackNum must remain sane.
+	_, err = cli.WriteTo([]byte("legit"), sw.LocalAddr())
+	require.NoError(t, err)
+
+	buf := make([]byte, 256)
+	require.NoError(t, srv.SetReadDeadline(time.Now().Add(time.Second)))
+	n, _, err := srv.ReadFrom(buf)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("legit"), buf[:n])
+
+	srvSess.mu.Lock()
+	gotAck := srvSess.ackNum
+	srvSess.mu.Unlock()
+	assert.Equal(t, origAck+uint32(len("legit")), gotAck)
+}
+
+func TestServerMaxSessionsCap(t *testing.T) {
+	cIP := netip.MustParseAddr("192.0.2.22")
+	sIP := netip.MustParseAddr("198.51.100.22")
+	cw, sw := newMemWirePair(cIP, sIP, 40022, 443, false)
+	defer cw.Close()
+
+	srv := listenWithWires([]packetWire{sw}, sw.LocalAddr(), true, false, Options{
+		MaxSessions: 2,
+	})
+	defer srv.Close()
+
+	tmp := make([]byte, packetBufSize)
+	for port := uint16(51001); port <= 51004; port++ {
+		raw, err := encodeSegment(tmp, tcpSegment{
+			SrcPort: port, DstPort: 443, Seq: uint32(port), Flags: flagSYN,
+		}, cIP, sIP, false, false)
+		require.NoError(t, err)
+		sw.in <- rawPacket{LocalIP: sIP, RemoteIP: cIP, Payload: append([]byte(nil), raw...)}
+	}
+
+	require.Eventually(t, func() bool {
+		srv.sessionsMu.RLock()
+		defer srv.sessionsMu.RUnlock()
+		return len(srv.sessions) == 2
+	}, time.Second, 5*time.Millisecond)
+}
+
+func TestBlindSYNProtectsEstablishedSessionUntilHandshakeCompletes(t *testing.T) {
+	cIP := netip.MustParseAddr("192.0.2.23")
+	sIP := netip.MustParseAddr("198.51.100.23")
+	cw, sw := newMemWirePair(cIP, sIP, 40023, 443, false)
+
+	srv := listenWithWires([]packetWire{sw}, sw.LocalAddr(), true, false, Options{})
+	defer srv.Close()
+
+	cli, err := dialWithWire(cw, cIP, netip.AddrPortFrom(sIP, 443), Options{HandshakeTimeout: 2 * time.Second})
+	require.NoError(t, err)
+
+	// Blind spoofed SYN from the same 4-tuple with a different ISN must NOT tear down cli's session.
+	tmp := make([]byte, packetBufSize)
+	spoofSYN, err := encodeSegment(tmp, tcpSegment{
+		SrcPort: 40023, DstPort: 443, Seq: 0x12345678, Flags: flagSYN,
+	}, cIP, sIP, false, false)
+	require.NoError(t, err)
+	sw.in <- rawPacket{LocalIP: sIP, RemoteIP: cIP, Payload: append([]byte(nil), spoofSYN...)}
+
+	// Original established session still exchanges data cleanly.
+	_, err = cli.WriteTo([]byte("before-real-reconnect"), sw.LocalAddr())
+	require.NoError(t, err)
+	buf := make([]byte, 256)
+	require.NoError(t, srv.SetReadDeadline(time.Now().Add(time.Second)))
+	n, addr, err := srv.ReadFrom(buf)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("before-real-reconnect"), buf[:n])
+	_, err = srv.WriteTo([]byte("reply-to-old"), addr)
+	require.NoError(t, err)
+	require.NoError(t, cli.SetReadDeadline(time.Now().Add(time.Second)))
+	n, _, err = cli.ReadFrom(buf)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("reply-to-old"), buf[:n])
+	_ = cli.Close()
+
+	// Now perform a legitimate full 3-way handshake from the same 4-tuple (even without FIN having arrived).
+	cw2 := &memWire{
+		localIP: cIP, localPort: 40023, in: make(chan rawPacket, 256),
+		dlCh: make(chan struct{}), closeCh: make(chan struct{}), peer: sw,
+	}
+	sw.mu.Lock()
+	sw.peer = cw2
+	sw.mu.Unlock()
+
+	cli2, err := dialWithWire(cw2, cIP, netip.AddrPortFrom(sIP, 443), Options{HandshakeTimeout: 2 * time.Second})
+	require.NoError(t, err)
+	defer cli2.Close()
+
+	_, err = cli2.WriteTo([]byte("promoted"), sw.LocalAddr())
+	require.NoError(t, err)
+	require.NoError(t, srv.SetReadDeadline(time.Now().Add(time.Second)))
+	n, _, err = srv.ReadFrom(buf)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("promoted"), buf[:n])
+}
+
+func TestHandshakeAndCloseWriteDeadlines(t *testing.T) {
+	cIP := netip.MustParseAddr("192.0.2.24")
+	sIP := netip.MustParseAddr("198.51.100.24")
+	cwBase, sw := newMemWirePair(cIP, sIP, 40024, 443, false)
+	cw := &failingWire{memWire: cwBase}
+
+	srv := listenWithWires([]packetWire{sw}, sw.LocalAddr(), true, false, Options{})
+	defer srv.Close()
+
+	cli, err := dialWithWire(cw, cIP, netip.AddrPortFrom(sIP, 443), Options{HandshakeTimeout: 2 * time.Second})
+	require.NoError(t, err)
+
+	// After dialWithWire finishes, write deadline must have been cleared (0).
+	assert.Equal(t, int64(0), cw.writeDeadln.Load())
+
+	// Closing client must set a bounded write deadline for best-effort FIN|ACK.
+	require.NoError(t, cli.Close())
+	assert.NotEqual(t, int64(0), cw.writeDeadln.Load())
+}
+
+func TestWriteToSkipsNonEstablishedSession(t *testing.T) {
+	cIP := netip.MustParseAddr("192.0.2.25")
+	sIP := netip.MustParseAddr("198.51.100.25")
+	cw, sw := newMemWirePair(cIP, sIP, 40025, 443, false)
+	defer cw.Close()
+
+	var sentData bool
+	sw.onWrite = func(_, _ netip.Addr, seg []byte) bool {
+		if len(seg) >= 14 && seg[13]&flagPSH != 0 {
+			sentData = true
+		}
+		return true
+	}
+
+	srv := listenWithWires([]packetWire{sw}, sw.LocalAddr(), true, false, Options{})
+	defer srv.Close()
+
+	// Insert half-open SYN only (not established).
+	tmp := make([]byte, packetBufSize)
+	synRaw, err := encodeSegment(tmp, tcpSegment{
+		SrcPort: 40025, DstPort: 443, Seq: 123, Flags: flagSYN,
+	}, cIP, sIP, false, false)
+	require.NoError(t, err)
+	sw.in <- rawPacket{LocalIP: sIP, RemoteIP: cIP, Payload: append([]byte(nil), synRaw...)}
+
+	key := sessionKey{localIP: sIP, remote: netip.AddrPortFrom(cIP, 40025)}
+	require.Eventually(t, func() bool {
+		srv.sessionsMu.RLock()
+		defer srv.sessionsMu.RUnlock()
+		return srv.sessions[key] != nil
+	}, time.Second, 5*time.Millisecond)
+
+	n, err := srv.WriteTo([]byte("should not send"), &sessionAddr{localIP: sIP, remote: netip.AddrPortFrom(cIP, 40025)})
+	require.NoError(t, err)
+	assert.Equal(t, len("should not send"), n)
+	assert.False(t, sentData)
+}
+
+func TestServerMultiLocalIPSessionIsolation(t *testing.T) {
+	cIP := netip.MustParseAddr("192.0.2.26")
+	sIP1 := netip.MustParseAddr("198.51.100.26")
+	sIP2 := netip.MustParseAddr("198.51.100.27")
+
+	// Server wildcard wire receiving traffic destined to both sIP1 and sIP2 from the same client 40026.
+	sw := &memWire{
+		localIP: netip.IPv4Unspecified(), localPort: 443,
+		in: make(chan rawPacket, 256), dlCh: make(chan struct{}), closeCh: make(chan struct{}),
+	}
+	var repliedLocalIPs []netip.Addr
+	var mu sync.Mutex
+	sw.onWrite = func(localIP, _ netip.Addr, seg []byte) bool {
+		if len(seg) >= 14 && seg[13]&flagPSH != 0 {
+			mu.Lock()
+			repliedLocalIPs = append(repliedLocalIPs, localIP)
+			mu.Unlock()
+		}
+		return false
+	}
+
+	srv := listenWithWires([]packetWire{sw}, sw.LocalAddr(), true, false, Options{})
+	defer srv.Close()
+
+	// Complete two separate handshakes from same client IP:port to two different server local IPs.
+	tmp := make([]byte, packetBufSize)
+	for i, dst := range []netip.Addr{sIP1, sIP2} {
+		isn := uint32(1000 * (i + 1))
+		synRaw, err := encodeSegment(tmp, tcpSegment{
+			SrcPort: 40026, DstPort: 443, Seq: isn, Flags: flagSYN,
+		}, cIP, dst, false, false)
+		require.NoError(t, err)
+		sw.in <- rawPacket{LocalIP: dst, RemoteIP: cIP, Payload: append([]byte(nil), synRaw...)}
+
+		key := sessionKey{localIP: dst, remote: netip.AddrPortFrom(cIP, 40026)}
+		require.Eventually(t, func() bool {
+			srv.sessionsMu.RLock()
+			defer srv.sessionsMu.RUnlock()
+			return srv.sessions[key] != nil
+		}, time.Second, 5*time.Millisecond)
+
+		srv.sessionsMu.RLock()
+		sess := srv.sessions[key]
+		srv.sessionsMu.RUnlock()
+		sess.mu.Lock()
+		srvSeq := sess.localSeq
+		sess.mu.Unlock()
+
+		ackData, err := encodeSegment(tmp, tcpSegment{
+			SrcPort: 40026, DstPort: 443, Seq: isn + 1, Ack: srvSeq,
+			Flags: flagPSH | flagACK, Payload: []byte(dst.String()),
+		}, cIP, dst, false, false)
+		require.NoError(t, err)
+		sw.in <- rawPacket{LocalIP: dst, RemoteIP: cIP, Payload: append([]byte(nil), ackData...)}
+	}
+
+	buf := make([]byte, 256)
+	require.NoError(t, srv.SetReadDeadline(time.Now().Add(time.Second)))
+	for range 2 {
+		n, addr, err := srv.ReadFrom(buf)
+		require.NoError(t, err)
+		_, err = srv.WriteTo(buf[:n], addr)
+		require.NoError(t, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.ElementsMatch(t, []netip.Addr{sIP1, sIP2}, repliedLocalIPs)
 }

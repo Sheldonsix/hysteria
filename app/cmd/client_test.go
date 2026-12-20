@@ -408,6 +408,8 @@ func TestClientFakeTCPConfigAndValidation(t *testing.T) {
 		assert.NotNil(t, hyCfg.ConnFactory)
 		assert.True(t, hyCfg.QUICConfig.DisableGSO)
 		assert.True(t, hyCfg.QUICConfig.DisablePathMTUDiscovery)
+		assert.True(t, hyCfg.QUICConfig.DisableChromeParrot)
+		assert.Equal(t, uint16(1200), hyCfg.QUICConfig.InitialPacketSize)
 	})
 
 	t.Run("rejects faketcp with mimic", func(t *testing.T) {
@@ -494,18 +496,51 @@ func TestFakeTCPFirewallManagerDynamicReconnect(t *testing.T) {
 	addr1 := &net.UDPAddr{IP: net.ParseIP("198.51.100.1"), Port: 443}
 	addr2 := &net.UDPAddr{IP: net.ParseIP("198.51.100.2"), Port: 443}
 
-	// First dial installs rule; repeat dial to same IP is a no-op.
-	assert.NoError(t, mgr.Ensure(addr1))
-	assert.NoError(t, mgr.Ensure(addr1))
+	// First dial installs rule; concurrent/repeat acquire on same IP shares ref without re-installing.
+	rel1a, err := mgr.Acquire(addr1)
+	assert.NoError(t, err)
+	rel1b, err := mgr.Acquire(addr1)
+	assert.NoError(t, err)
 	assert.Equal(t, []string{"198.51.100.1"}, installed)
 
-	// Reconnect after DDNS change installs rule for the new IP.
-	assert.NoError(t, mgr.Ensure(addr2))
+	// Releasing one ref keeps rule active while second ref remains.
+	rel1a()
+	rel1a() // idempotent
+	assert.Empty(t, closed)
+
+	// Reconnect after DDNS change acquires rule for new IP, then releasing old ref reclaims old IP rule immediately.
+	rel2, err := mgr.Acquire(addr2)
+	assert.NoError(t, err)
 	assert.Equal(t, []string{"198.51.100.1", "198.51.100.2"}, installed)
 
-	// Close cleans up every installed handle in reverse order.
+	rel1b()
+	assert.Equal(t, []string{"198.51.100.1"}, closed)
+
+	// Close cleans up remaining active handles.
 	assert.NoError(t, mgr.Close())
-	assert.Equal(t, []string{"198.51.100.2", "198.51.100.1"}, closed)
+	assert.Equal(t, []string{"198.51.100.1", "198.51.100.2"}, closed)
+
+	// Releasing after manager Close is a safe no-op.
+	rel2()
+
+	// Dial failure via fakeTCPFWConnFactory immediately rolls back the acquired rule.
+	dialErrMgr := newFakeTCPFirewallManager(false)
+	var dialRollback []string
+	dialErrMgr.setupFn = func(rule firewall.FakeTCPRSTRule) (io.Closer, error) {
+		key := rule.IPs[0].String()
+		return closeFunc(func() error {
+			dialRollback = append(dialRollback, key)
+			return nil
+		}), nil
+	}
+	factory := &fakeTCPFWConnFactory{
+		inner: failingConnFactory{err: assert.AnError},
+		fw:    dialErrMgr,
+	}
+	_, err = factory.New(addr1)
+	assert.ErrorIs(t, err, assert.AnError)
+	assert.Equal(t, []string{"198.51.100.1"}, dialRollback)
+	assert.NoError(t, dialErrMgr.Close())
 
 	// Disabled manager never installs rules.
 	disabledMgr := newFakeTCPFirewallManager(true)
@@ -514,9 +549,19 @@ func TestFakeTCPFirewallManagerDynamicReconnect(t *testing.T) {
 		called = true
 		return nil, nil
 	}
-	assert.NoError(t, disabledMgr.Ensure(addr1))
+	relDis, err := disabledMgr.Acquire(addr1)
+	assert.NoError(t, err)
+	relDis()
 	assert.False(t, called)
 	assert.NoError(t, disabledMgr.Close())
+}
+
+type failingConnFactory struct {
+	err error
+}
+
+func (f failingConnFactory) New(net.Addr) (net.PacketConn, error) {
+	return nil, f.err
 }
 
 func stringRef(s string) *string {

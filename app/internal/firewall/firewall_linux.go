@@ -3,6 +3,7 @@
 package firewall
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,11 +16,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	eUtils "github.com/apernet/hysteria/extras/v2/utils"
 )
 
-const firewallBackendEnv = "HYSTERIA_FIREWALL_BACKEND"
+const (
+	firewallBackendEnv = "HYSTERIA_FIREWALL_BACKEND"
+	firewallTagEnv     = "HYSTERIA_FIREWALL_TAG"
+	firewallCmdTimeout = 15 * time.Second
+)
 
 type osCommandRunner struct{}
 
@@ -28,7 +34,9 @@ func (osCommandRunner) LookPath(file string) (string, error) {
 }
 
 func (osCommandRunner) Run(name string, args ...string) error {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), firewallCmdTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s %v: %w: %s", name, args, err, string(out))
 	}
@@ -37,11 +45,12 @@ func (osCommandRunner) Run(name string, args ...string) error {
 
 type closerFuncs struct {
 	mu   sync.Mutex
-	fns  []func()
+	fns  []func() error
 	once sync.Once
+	err  error
 }
 
-func (c *closerFuncs) add(fn func()) {
+func (c *closerFuncs) add(fn func() error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.fns = append(c.fns, fn)
@@ -50,13 +59,18 @@ func (c *closerFuncs) add(fn func()) {
 func (c *closerFuncs) Close() error {
 	c.once.Do(func() {
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		for i := len(c.fns) - 1; i >= 0; i-- {
-			c.fns[i]()
-		}
+		fns := c.fns
 		c.fns = nil
+		c.mu.Unlock()
+		var errs []error
+		for i := len(fns) - 1; i >= 0; i-- {
+			if err := fns[i](); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		c.err = errors.Join(errs...)
 	})
-	return nil
+	return c.err
 }
 
 func SetupUDPPortRedirect(listenAddr *net.UDPAddr, ports eUtils.PortUnion) (*closerFuncs, error) {
@@ -99,7 +113,7 @@ func setupNFTablesRedirect(r commandRunner, listenAddr *net.UDPAddr, ports, redi
 			_ = cleanup.Close()
 			return nil, err
 		}
-		cleanup.add(func() { _ = nft("delete", "table", family, tableName) })
+		cleanup.add(func() error { return nft("delete", "table", family, tableName) })
 		for _, chainArgs := range [][]string{
 			{"add", "chain", family, tableName, "prerouting", "{", "type", "nat", "hook", "prerouting", "priority", "-100;", "policy", "accept;", "}"},
 			{"add", "chain", family, tableName, "output", "{", "type", "nat", "hook", "output", "priority", "-100;", "policy", "accept;", "}"},
@@ -148,9 +162,11 @@ func setupIPTablesRedirect(r commandRunner, listenAddr *net.UDPAddr, ports, redi
 			_ = cleanup.Close()
 			return nil, err
 		}
-		cleanup.add(func() {
-			_ = ipt("-t", "nat", "-F", chainName)
-			_ = ipt("-t", "nat", "-X", chainName)
+		cleanup.add(func() error {
+			return errors.Join(
+				ipt("-t", "nat", "-F", chainName),
+				ipt("-t", "nat", "-X", chainName),
+			)
 		})
 		var targetArgs []string
 		if bin == "ip6tables" && listenAddr.IP != nil && !listenAddr.IP.IsUnspecified() {
@@ -180,7 +196,7 @@ func setupIPTablesRedirect(r commandRunner, listenAddr *net.UDPAddr, ports, redi
 					return nil, err
 				}
 				deleteArgs := append([]string{"-t", "nat", "-D", baseChain}, args[4:]...)
-				cleanup.add(func() { _ = ipt(deleteArgs...) })
+				cleanup.add(func() error { return ipt(deleteArgs...) })
 			}
 		}
 	}
@@ -343,10 +359,24 @@ func setupFakeTCPBlockRSTWithRunner(r commandRunner, rule FakeTCPRSTRule) (*clos
 	}
 }
 
+func sanitizeFirewallTag(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+			if b.Len() >= 16 {
+				break
+			}
+		}
+	}
+	return b.String()
+}
+
 func setupNFTablesFakeTCPRST(r commandRunner, rule FakeTCPRSTRule, enableV4, enableV6 bool, v4IPs, v6IPs []net.IP) (*closerFuncs, error) {
 	cleanup := &closerFuncs{}
 	portStr := strconv.Itoa(int(rule.Port))
 	suffix := randomHexSuffix()
+	tag := sanitizeFirewallTag(os.Getenv(firewallTagEnv))
 
 	installFamily := func(family string, ips []net.IP) (*closerFuncs, error) {
 		famCleanup := &closerFuncs{}
@@ -359,10 +389,13 @@ func setupNFTablesFakeTCPRST(r commandRunner, rule FakeTCPRSTRule, enableV4, ena
 		}
 		hash := shortHash(fmt.Sprintf("ftcp|%s|%s|%d", role, family, rule.Port))
 		tableName := fmt.Sprintf("hysteria_ftcp_%s_%s", hash, suffix)
+		if tag != "" {
+			tableName = fmt.Sprintf("hysteria_ftcp_%s_%s_%s", tag, hash, suffix)
+		}
 		if err := nft("add", "table", family, tableName); err != nil {
 			return nil, err
 		}
-		famCleanup.add(func() { _ = nft("delete", "table", family, tableName) })
+		famCleanup.add(func() error { return nft("delete", "table", family, tableName) })
 
 		// Priority -300 (raw) runs BEFORE nf_conntrack (-200) using standard nft_chain_filter
 		// (requires no kmod-ipt-raw) so kernel RSTs never poison conntrack state on OpenWrt fw4.
@@ -409,7 +442,7 @@ func setupNFTablesFakeTCPRST(r commandRunner, rule FakeTCPRSTRule, enableV4, ena
 			_ = cleanup.Close()
 			return nil, fmt.Errorf("failed to install IPv4 nftables FakeTCP anti-RST rule (needs root/CAP_NET_ADMIN or set disableFirewall: true): %w", err)
 		}
-		cleanup.add(func() { _ = c4.Close() })
+		cleanup.add(c4.Close)
 		v4OK = true
 	}
 
@@ -427,7 +460,7 @@ func setupNFTablesFakeTCPRST(r commandRunner, rule FakeTCPRSTRule, enableV4, ena
 				return nil, fmt.Errorf("failed to install IPv6 nftables FakeTCP anti-RST rule (needs root/CAP_NET_ADMIN or set disableFirewall: true): %w", err)
 			}
 		} else {
-			cleanup.add(func() { _ = c6.Close() })
+			cleanup.add(c6.Close)
 		}
 	}
 
@@ -463,6 +496,7 @@ func setupIPTablesFakeTCPRST(r commandRunner, rule FakeTCPRSTRule, enableV4, ena
 			}
 		}
 
+		filterWarned := false
 		for _, match := range matchList {
 			// Prefer raw table (runs before nf_conntrack); fall back to filter table on stripped OpenWrt without kmod-ipt-raw.
 			table := "raw"
@@ -474,9 +508,13 @@ func setupIPTablesFakeTCPRST(r commandRunner, rule FakeTCPRSTRule, enableV4, ena
 					_ = famCleanup.Close()
 					return nil, fmt.Errorf("raw table failed (%v) and filter table fallback failed: %w", err, err2)
 				}
+				if !filterWarned && rule.Warn != nil {
+					filterWarned = true
+					rule.Warn("iptables raw table unavailable; fell back to filter table (conntrack may mark FakeTCP packets INVALID on strict firewalls — install kmod-ipt-raw or use nftables)", err)
+				}
 			}
 			delArgs := append([]string{"-t", table, "-D", "OUTPUT"}, match...)
-			famCleanup.add(func() { _ = ipt(delArgs...) })
+			famCleanup.add(func() error { return ipt(delArgs...) })
 		}
 		return famCleanup, nil
 	}
@@ -488,7 +526,7 @@ func setupIPTablesFakeTCPRST(r commandRunner, rule FakeTCPRSTRule, enableV4, ena
 			_ = cleanup.Close()
 			return nil, fmt.Errorf("failed to install IPv4 iptables FakeTCP anti-RST rule (needs root/CAP_NET_ADMIN or set disableFirewall: true): %w", err)
 		}
-		cleanup.add(func() { _ = c4.Close() })
+		cleanup.add(c4.Close)
 		v4OK = true
 	}
 
@@ -504,7 +542,7 @@ func setupIPTablesFakeTCPRST(r commandRunner, rule FakeTCPRSTRule, enableV4, ena
 				return nil, fmt.Errorf("failed to install IPv6 ip6tables FakeTCP anti-RST rule (needs root/CAP_NET_ADMIN or set disableFirewall: true): %w", err)
 			}
 		} else {
-			cleanup.add(func() { _ = c6.Close() })
+			cleanup.add(c6.Close)
 		}
 	}
 

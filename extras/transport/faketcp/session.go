@@ -17,9 +17,27 @@ const (
 	stateClosed
 )
 
-const finAckWindow uint32 = 1 << 20 // 1 MiB recent send window for validating FIN|ACK
+const (
+	finAckWindow      uint32 = 1 << 20  // 1 MiB recent send window for validating FIN|ACK
+	maxSeqForwardJump uint32 = 32 << 20 // 32 MiB max sequence window around ackNum
+)
 
 var processStart = time.Now()
+
+type sessionKey struct {
+	localIP netip.Addr
+	remote  netip.AddrPort
+}
+
+// sessionAddr carries both the remote endpoint and the server local IP that
+// received the packet, so wildcard multi-IP servers reply from the matching IP.
+type sessionAddr struct {
+	localIP netip.Addr
+	remote  netip.AddrPort
+}
+
+func (a *sessionAddr) Network() string { return "udp" }
+func (a *sessionAddr) String() string  { return a.remote.String() }
 
 type session struct {
 	mu sync.Mutex
@@ -51,6 +69,17 @@ func tsNow(offset uint32) uint32 {
 // seqAfter reports whether sequence number a is strictly ahead of b in modulo-2^32 arithmetic.
 func seqAfter(a, b uint32) bool {
 	return int32(a-b) > 0
+}
+
+// seqWithinWindow reports whether endSeq is ahead of (or equal to) ackNum within maxSeqForwardJump.
+func seqWithinWindow(endSeq, ackNum uint32) bool {
+	return uint32(endSeq-ackNum) <= maxSeqForwardJump
+}
+
+// seqPlausible reports whether a segment covering [segSeq, endSeq) lies within
+// maxSeqForwardJump ahead of or behind ackNum in modulo-2^32 sequence space.
+func seqPlausible(segSeq, endSeq, ackNum uint32) bool {
+	return uint32(endSeq-ackNum) <= maxSeqForwardJump || uint32(ackNum-segSeq) <= maxSeqForwardJump
 }
 
 // seqInRecentWindow reports whether ack equals localSeq or lags behind it within finAckWindow.
