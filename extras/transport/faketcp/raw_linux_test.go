@@ -172,11 +172,18 @@ func TestParseIPv6PktInfoDst(t *testing.T) {
 }
 
 type fakeRawConn struct {
-	writeErr error
-	calls    int
+	writeErr   error
+	controlErr error
+	calls      int
 }
 
-func (f *fakeRawConn) Control(func(fd uintptr)) error   { return nil }
+func (f *fakeRawConn) Control(fn func(fd uintptr)) error {
+	if f.controlErr != nil {
+		return f.controlErr
+	}
+	fn(42)
+	return nil
+}
 func (f *fakeRawConn) Read(func(fd uintptr) bool) error { return nil }
 func (f *fakeRawConn) Write(fn func(fd uintptr) bool) error {
 	for {
@@ -245,4 +252,66 @@ func TestWriteRawWithRetry(t *testing.T) {
 		err := writeRawWithRetry(rc, func(fd int) error { return nil })
 		assert.True(t, errors.Is(err, net.ErrClosed))
 	})
+}
+
+func TestDrainRawConn(t *testing.T) {
+	t.Run("empty queue returns nil on EAGAIN or EWOULDBLOCK", func(t *testing.T) {
+		for _, emptyErr := range []error{unix.EAGAIN, unix.EWOULDBLOCK} {
+			rc := &fakeRawConn{}
+			calls := 0
+			err := drainRawConn(rc, func(int, []byte) error {
+				calls++
+				return emptyErr
+			}, 4, 4)
+			require.NoError(t, err)
+			assert.Equal(t, 1, calls)
+		}
+	})
+
+	t.Run("EINTR retries without consuming packet limit", func(t *testing.T) {
+		rc := &fakeRawConn{}
+		seq := []error{unix.EINTR, nil, unix.EINTR, nil, unix.EAGAIN}
+		idx := 0
+		err := drainRawConn(rc, func(int, []byte) error {
+			e := seq[idx]
+			idx++
+			return e
+		}, 3, 5)
+		require.NoError(t, err)
+		assert.Equal(t, len(seq), idx)
+	})
+
+	t.Run("fails when EINTR limit is reached", func(t *testing.T) {
+		rc := &fakeRawConn{}
+		err := drainRawConn(rc, func(int, []byte) error { return unix.EINTR }, 10, 3)
+		assert.ErrorContains(t, err, "interrupted 3 times")
+	})
+
+	t.Run("fails with errStartupDrainLimit when packet limit is reached", func(t *testing.T) {
+		rc := &fakeRawConn{}
+		err := drainRawConn(rc, func(int, []byte) error { return nil }, 3, 5)
+		assert.ErrorIs(t, err, errStartupDrainLimit)
+	})
+
+	t.Run("propagates unexpected recv error", func(t *testing.T) {
+		rc := &fakeRawConn{}
+		err := drainRawConn(rc, func(int, []byte) error { return unix.EINVAL }, 10, 5)
+		assert.ErrorIs(t, err, unix.EINVAL)
+	})
+
+	t.Run("propagates rawConn Control error", func(t *testing.T) {
+		rc := &fakeRawConn{controlErr: net.ErrClosed}
+		err := drainRawConn(rc, func(int, []byte) error { return nil }, 10, 5)
+		assert.ErrorIs(t, err, net.ErrClosed)
+	})
+}
+
+func TestListenAndDialReturnUntypedNilOnError(t *testing.T) {
+	conn, err := Listen(&net.UDPAddr{Port: -1}, Options{})
+	require.Error(t, err)
+	require.True(t, conn == nil, "Listen must return untyped nil on error, got %T", conn)
+
+	conn, err = Dial(nil, Options{})
+	require.Error(t, err)
+	require.True(t, conn == nil, "Dial must return untyped nil on error, got %T", conn)
 }

@@ -187,6 +187,8 @@ socks5:
 
 3. **MTU、ChromeParrot 与 GSO 自动调整**
    - 带 Timestamps 的伪 TCP 头为 32 字节（比 UDP 头多 24 字节）。启用 FakeTCP 时，客户端和服务端会自动强制关闭 `GSO` 与 `PMTUD`（`DisableGSO: true`、`DisablePathMTUDiscovery: true`），并将两端 `InitialPacketSize` 约束为 `1200`（客户端同时关闭 `ChromeParrot`，避免其把初始包强制放大到 `1250B`），使 `IPv6 (40B) + FakeTCP (32B) + Salamander (8B) + QUIC (1200B) = 1280B` 严格落在 IPv6 最小 MTU（`1280B`）与 PPPoE（`1492B`）安全预算内。
+   - 若同时启用 `obfs.type: gecko`，两端配置校验会限制 `minPacketSize` / `maxPacketSize` 非负、不超过 **`1208`**（`IPv6 (40B) + FakeTCP (32B) + 1208B = 1280B`），且与默认值（`min=512`、`max=1200`）展开后满足 `minPacketSize <= maxPacketSize`。
+   - 服务端防 RST 规则会在 FakeTCP 开始处理队列并回应 `SYN` 之前安装（即先绑定端口与 raw socket、安装规则、排空预启动队列、再启动收包循环）；但在绑定端口到防火墙规则生效的极短窗口内，Linux 内核仍可能对提前到达的 `SYN` 发送普通关闭端口的 `RST`。
 
 4. **OpenWrt / 老旧 Linux 专属注意事项**
    - **OpenWrt `fw3`（`iptables`）与 `conntrack`**：老 OpenWrt 若未安装 `kmod-ipt-raw`，程序会自动回退到 `filter` 表 `OUTPUT` 链屏蔽 RST 并打印警告日志。如果路由器开启了严格的 `INVALID` 包丢弃策略导致连上后几秒断流，建议安装 `kmod-ipt-raw`（`opkg install kmod-ipt-raw`），或升级到使用 `nftables` 的 OpenWrt 22.03+（`fw4` 下 `priority -300` 无需额外 kmod）。

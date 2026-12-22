@@ -483,6 +483,61 @@ func (c *clientConfig) validateMimic() error {
 	return nil
 }
 
+// fakeTCPGeckoMaxPacketSize is the largest Gecko outer packet size
+// (Salamander salt + Gecko header + padding + chunk) that fits inside
+// the IPv6 minimum MTU (1280B) with FakeTCP Timestamps headers:
+// 1280 - 40 (IPv6) - 32 (FakeTCP) = 1208 bytes.
+const (
+	fakeTCPGeckoDefaultMinPacketSize = 512
+	fakeTCPGeckoDefaultMaxPacketSize = 1200
+	fakeTCPGeckoMaxPacketSize        = 1208
+)
+
+func validateFakeTCPGeckoSizes(obfsType string, minPkt, maxPkt int) error {
+	if !strings.EqualFold(obfsType, "gecko") {
+		return nil
+	}
+	if minPkt < 0 {
+		return configError{
+			Field: "obfs.gecko.minPacketSize",
+			Err:   errors.New("must not be negative"),
+		}
+	}
+	if maxPkt < 0 {
+		return configError{
+			Field: "obfs.gecko.maxPacketSize",
+			Err:   errors.New("must not be negative"),
+		}
+	}
+	if maxPkt > fakeTCPGeckoMaxPacketSize {
+		return configError{
+			Field: "obfs.gecko.maxPacketSize",
+			Err:   fmt.Errorf("must not exceed %d with faketcp (IPv6 1280B MTU budget)", fakeTCPGeckoMaxPacketSize),
+		}
+	}
+	if minPkt > fakeTCPGeckoMaxPacketSize {
+		return configError{
+			Field: "obfs.gecko.minPacketSize",
+			Err:   fmt.Errorf("must not exceed %d with faketcp (IPv6 1280B MTU budget)", fakeTCPGeckoMaxPacketSize),
+		}
+	}
+	effMin := minPkt
+	if effMin == 0 {
+		effMin = fakeTCPGeckoDefaultMinPacketSize
+	}
+	effMax := maxPkt
+	if effMax == 0 {
+		effMax = fakeTCPGeckoDefaultMaxPacketSize
+	}
+	if effMin > effMax {
+		return configError{
+			Field: "obfs.gecko",
+			Err:   fmt.Errorf("minPacketSize (%d) must not exceed effective maxPacketSize (%d)", effMin, effMax),
+		}
+	}
+	return nil
+}
+
 func (c *clientConfig) validateFakeTCP() error {
 	if !c.isFakeTCP() {
 		return nil
@@ -502,6 +557,9 @@ func (c *clientConfig) validateFakeTCP() error {
 	_, port, _ := parseServerAddrString(c.Server)
 	if isPortHoppingPort(port) {
 		return configError{Field: "transport.type", Err: errors.New("faketcp cannot be used with port hopping")}
+	}
+	if err := validateFakeTCPGeckoSizes(c.Obfs.Type, c.Obfs.Gecko.MinPacketSize, c.Obfs.Gecko.MaxPacketSize); err != nil {
+		return err
 	}
 	return nil
 }

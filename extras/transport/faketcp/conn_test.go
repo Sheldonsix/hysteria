@@ -32,6 +32,11 @@ type memWire struct {
 	closed   bool
 	closeCh  chan struct{}
 	onWrite  func(localIP, remoteIP netip.Addr, seg []byte) bool // return false to drop
+	onDrain  func()
+	onRead   func()
+	drainErr error
+	drainCap int
+	readSeen bool
 	writeDel time.Duration
 }
 
@@ -61,6 +66,17 @@ func newMemWirePair(clientIP, serverIP netip.Addr, clientPort, serverPort uint16
 }
 
 func (m *memWire) ReadPacket(buf []byte) (rawPacket, error) {
+	m.mu.Lock()
+	if !m.readSeen {
+		m.readSeen = true
+		onRead := m.onRead
+		m.mu.Unlock()
+		if onRead != nil {
+			onRead()
+		}
+	} else {
+		m.mu.Unlock()
+	}
 	for {
 		m.mu.Lock()
 		closed := m.closed
@@ -157,13 +173,50 @@ func (m *memWire) WritePacket(localIP, remoteIP netip.Addr, tcpSegment []byte) e
 	return nil
 }
 
-func (m *memWire) ChecksumOffload() bool         { return m.offload }
-func (m *memWire) IsIPv6() bool                  { return m.isIPv6 }
-func (m *memWire) LocalPort() uint16             { return m.localPort }
-func (m *memWire) LocalAddr() net.Addr           { return addrPortToUDPAddr(netip.AddrPortFrom(m.localIP, m.localPort)) }
+func (m *memWire) ChecksumOffload() bool { return m.offload }
+func (m *memWire) IsIPv6() bool          { return m.isIPv6 }
+func (m *memWire) LocalPort() uint16     { return m.localPort }
+func (m *memWire) LocalAddr() net.Addr {
+	return addrPortToUDPAddr(netip.AddrPortFrom(m.localIP, m.localPort))
+}
 func (m *memWire) SetWriteDeadline(time.Time) error { return nil }
-func (m *memWire) SetReadBuffer(int) error       { return nil }
-func (m *memWire) SetWriteBuffer(int) error      { return nil }
+func (m *memWire) SetReadBuffer(int) error          { return nil }
+func (m *memWire) SetWriteBuffer(int) error         { return nil }
+
+func (m *memWire) Drain() error {
+	m.mu.Lock()
+	onDrain := m.onDrain
+	drainErr := m.drainErr
+	drainCap := m.drainCap
+	m.mu.Unlock()
+	if onDrain != nil {
+		onDrain()
+	}
+	if drainErr != nil {
+		return drainErr
+	}
+	drained := 0
+	for {
+		select {
+		case <-m.in:
+			drained++
+			if drainCap > 0 && drained >= drainCap {
+				return errStartupDrainLimit
+			}
+		default:
+			return nil
+		}
+	}
+}
+
+// listenWithWires is a test-only convenience wrapper around listenWithWiresE.
+func listenWithWires(wires []packetWire, localAddr net.Addr, boundV4, boundV6 bool, opts Options) *fakeTCPConn {
+	c, err := listenWithWiresE(wires, localAddr, boundV4, boundV6, opts)
+	if err != nil {
+		panic("faketcp: listenWithWires failed: " + err.Error())
+	}
+	return c
+}
 
 func (m *memWire) SetReadDeadline(t time.Time) error {
 	m.mu.Lock()
@@ -943,4 +996,213 @@ func TestServerMultiLocalIPSessionIsolation(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.ElementsMatch(t, []netip.Addr{sIP1, sIP2}, repliedLocalIPs)
+}
+
+func TestServerListenBeforeStartOrderingAndDrain(t *testing.T) {
+	t.Run("runs BeforeStart then Drain then ReadPacket and ignores stale SYN", func(t *testing.T) {
+		cIP := netip.MustParseAddr("192.0.2.80")
+		sIP := netip.MustParseAddr("198.51.100.80")
+		cw, sw := newMemWirePair(cIP, sIP, 40080, 443, false)
+
+		var synAckCount atomic.Int32
+		sw.mu.Lock()
+		sw.onWrite = func(_, _ netip.Addr, seg []byte) bool {
+			parsed, err := decodeSegment(seg, sIP, cIP, false)
+			if err == nil && parsed.Flags&(flagSYN|flagACK) == (flagSYN|flagACK) {
+				synAckCount.Add(1)
+			}
+			return true
+		}
+		sw.mu.Unlock()
+
+		var tmp [128]byte
+		staleSYN, err := encodeSegment(tmp[:], tcpSegment{
+			SrcPort: 40080,
+			DstPort: 443,
+			Seq:     0x11223344,
+			Flags:   flagSYN,
+			Window:  defaultWindow,
+			TSval:   123,
+		}, cIP, sIP, false, false)
+		require.NoError(t, err)
+
+		var eventsMu sync.Mutex
+		var events []string
+		record := func(e string) {
+			eventsMu.Lock()
+			events = append(events, e)
+			eventsMu.Unlock()
+		}
+		firstReadDone := make(chan struct{})
+		sw.mu.Lock()
+		sw.onDrain = func() {
+			record("drain")
+		}
+		sw.onRead = func() {
+			record("readPacket")
+			close(firstReadDone)
+		}
+		sw.mu.Unlock()
+
+		srv, err := listenWithWiresE([]packetWire{sw}, sw.LocalAddr(), true, false, Options{
+			BeforeStart: func(info BoundInfo) error {
+				record("beforeStart")
+				assert.Equal(t, sw.LocalAddr(), info.LocalAddr)
+				assert.True(t, info.IPv4)
+				assert.False(t, info.IPv6)
+
+				// Inject a stale SYN before start; it must be drained before readLoop runs.
+				sw.in <- rawPacket{
+					LocalIP:  sIP,
+					RemoteIP: cIP,
+					Payload:  append([]byte(nil), staleSYN...),
+				}
+				return nil
+			},
+		})
+		require.NoError(t, err)
+		defer srv.Close()
+
+		select {
+		case <-firstReadDone:
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for server readLoop to begin")
+		}
+
+		eventsMu.Lock()
+		assert.Equal(t, []string{"beforeStart", "drain", "readPacket"}, events)
+		eventsMu.Unlock()
+		assert.Empty(t, sw.in, "stale SYN queued before start must be drained")
+		assert.Zero(t, synAckCount.Load(), "stale SYN must not produce SYN|ACK")
+
+		// A fresh handshake after startup must succeed normally.
+		cli, err := dialWithWire(cw, cIP, netip.AddrPortFrom(sIP, 443), Options{HandshakeTimeout: time.Second})
+		require.NoError(t, err)
+		defer cli.Close()
+		assert.Equal(t, int32(1), synAckCount.Load())
+	})
+
+	t.Run("BeforeStart error closes all wires without starting loops", func(t *testing.T) {
+		cIP := netip.MustParseAddr("192.0.2.81")
+		sIP := netip.MustParseAddr("198.51.100.81")
+		_, sw1 := newMemWirePair(cIP, sIP, 40081, 443, false)
+		_, sw2 := newMemWirePair(netip.MustParseAddr("2001:db8::81"), netip.MustParseAddr("2001:db8::1"), 40081, 443, true)
+
+		wantErr := errors.New("firewall setup failed")
+		srv, err := listenWithWiresE([]packetWire{sw1, sw2}, sw1.LocalAddr(), true, true, Options{
+			BeforeStart: func(BoundInfo) error {
+				return wantErr
+			},
+		})
+		assert.Nil(t, srv)
+		assert.ErrorIs(t, err, wantErr)
+
+		for _, w := range []*memWire{sw1, sw2} {
+			w.mu.Lock()
+			assert.True(t, w.closed)
+			assert.False(t, w.readSeen)
+			w.mu.Unlock()
+		}
+	})
+
+	t.Run("Drain error and drain limit close all wires and fail Listen", func(t *testing.T) {
+		cIP := netip.MustParseAddr("192.0.2.82")
+		sIP := netip.MustParseAddr("198.51.100.82")
+
+		t.Run("arbitrary drain error", func(t *testing.T) {
+			_, sw1 := newMemWirePair(cIP, sIP, 40082, 443, false)
+			_, sw2 := newMemWirePair(netip.MustParseAddr("2001:db8::82"), netip.MustParseAddr("2001:db8::1"), 40082, 443, true)
+			wantErr := errors.New("drain failed")
+			sw1.drainErr = wantErr
+
+			srv, err := listenWithWiresE([]packetWire{sw1, sw2}, sw1.LocalAddr(), true, true, Options{})
+			assert.Nil(t, srv)
+			assert.ErrorIs(t, err, wantErr)
+			for _, w := range []*memWire{sw1, sw2} {
+				w.mu.Lock()
+				assert.True(t, w.closed)
+				assert.False(t, w.readSeen)
+				w.mu.Unlock()
+			}
+		})
+
+		t.Run("drain limit exceeded", func(t *testing.T) {
+			_, sw := newMemWirePair(cIP, sIP, 40083, 443, false)
+			sw.drainCap = 2
+			sw.in <- rawPacket{LocalIP: sIP, RemoteIP: cIP, Payload: []byte{1}}
+			sw.in <- rawPacket{LocalIP: sIP, RemoteIP: cIP, Payload: []byte{2}}
+			sw.in <- rawPacket{LocalIP: sIP, RemoteIP: cIP, Payload: []byte{3}}
+
+			srv, err := listenWithWiresE([]packetWire{sw}, sw.LocalAddr(), true, false, Options{})
+			assert.Nil(t, srv)
+			assert.ErrorIs(t, err, errStartupDrainLimit)
+			sw.mu.Lock()
+			assert.True(t, sw.closed)
+			assert.False(t, sw.readSeen)
+			sw.mu.Unlock()
+		})
+	})
+
+	t.Run("BeforeStart panic still closes all wires", func(t *testing.T) {
+		cIP := netip.MustParseAddr("192.0.2.84")
+		sIP := netip.MustParseAddr("198.51.100.84")
+		_, sw1 := newMemWirePair(cIP, sIP, 40084, 443, false)
+		_, sw2 := newMemWirePair(netip.MustParseAddr("2001:db8::84"), netip.MustParseAddr("2001:db8::1"), 40084, 443, true)
+
+		assert.PanicsWithValue(t, "boom", func() {
+			_, _ = listenWithWiresE([]packetWire{sw1, sw2}, sw1.LocalAddr(), true, true, Options{
+				BeforeStart: func(BoundInfo) error {
+					panic("boom")
+				},
+			})
+		})
+		for _, w := range []*memWire{sw1, sw2} {
+			w.mu.Lock()
+			assert.True(t, w.closed)
+			assert.False(t, w.readSeen)
+			w.mu.Unlock()
+		}
+	})
+}
+
+func TestPacketConnWrappersReturnUntypedNilOnError(t *testing.T) {
+	t.Run("listen wrapper on BeforeStart error", func(t *testing.T) {
+		cIP := netip.MustParseAddr("192.0.2.90")
+		sIP := netip.MustParseAddr("198.51.100.90")
+		_, sw := newMemWirePair(cIP, sIP, 40090, 443, false)
+		wantErr := errors.New("before start boom")
+
+		conn, err := listenPacketConnWithWires([]packetWire{sw}, sw.LocalAddr(), true, false, Options{
+			BeforeStart: func(BoundInfo) error { return wantErr },
+		})
+		require.ErrorIs(t, err, wantErr)
+		require.True(t, conn == nil, "returned net.PacketConn must be untyped nil, got %T", conn)
+	})
+
+	t.Run("listen wrapper on Drain error", func(t *testing.T) {
+		cIP := netip.MustParseAddr("192.0.2.91")
+		sIP := netip.MustParseAddr("198.51.100.91")
+		_, sw := newMemWirePair(cIP, sIP, 40091, 443, false)
+		wantErr := errors.New("drain boom")
+		sw.drainErr = wantErr
+
+		conn, err := listenPacketConnWithWires([]packetWire{sw}, sw.LocalAddr(), true, false, Options{})
+		require.ErrorIs(t, err, wantErr)
+		require.True(t, conn == nil, "returned net.PacketConn must be untyped nil, got %T", conn)
+	})
+
+	t.Run("dial wrapper on handshake timeout", func(t *testing.T) {
+		cIP := netip.MustParseAddr("192.0.2.92")
+		sIP := netip.MustParseAddr("198.51.100.92")
+		cw, _ := newMemWirePair(cIP, sIP, 40092, 443, false)
+		cw.mu.Lock()
+		cw.onWrite = func(_, _ netip.Addr, _ []byte) bool { return false }
+		cw.mu.Unlock()
+
+		conn, err := dialPacketConnWithWire(cw, cIP, netip.AddrPortFrom(sIP, 443), Options{
+			HandshakeTimeout: 100 * time.Millisecond,
+		})
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.True(t, conn == nil, "returned net.PacketConn must be untyped nil, got %T", conn)
+	})
 }

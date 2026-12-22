@@ -474,6 +474,115 @@ func TestClientFakeTCPConfigAndValidation(t *testing.T) {
 		_, err := cfg.Config()
 		assert.ErrorContains(t, err, "port hopping")
 	})
+
+	t.Run("validates gecko packet sizes with faketcp MTU budget", func(t *testing.T) {
+		okDefault := clientConfig{
+			Server:    "198.51.100.10:443",
+			Transport: clientConfigTransport{Type: "faketcp"},
+			Obfs: clientConfigObfs{
+				Type:  "gecko",
+				Gecko: clientConfigObfsGecko{Password: "test-psk"},
+			},
+		}
+		_, err := okDefault.Config()
+		assert.NoError(t, err)
+
+		okBoundary := clientConfig{
+			Server:    "198.51.100.10:443",
+			Transport: clientConfigTransport{Type: "faketcp"},
+			Obfs: clientConfigObfs{
+				Type:  "gecko",
+				Gecko: clientConfigObfsGecko{Password: "test-psk", MinPacketSize: 512, MaxPacketSize: 1208},
+			},
+		}
+		_, err = okBoundary.Config()
+		assert.NoError(t, err)
+
+		badMax := clientConfig{
+			Server:    "198.51.100.10:443",
+			Transport: clientConfigTransport{Type: "faketcp"},
+			Obfs: clientConfigObfs{
+				Type:  "gecko",
+				Gecko: clientConfigObfsGecko{Password: "test-psk", MaxPacketSize: 1209},
+			},
+		}
+		var ce configError
+		_, err = badMax.Config()
+		assert.ErrorAs(t, err, &ce)
+		assert.Equal(t, "obfs.gecko.maxPacketSize", ce.Field)
+
+		badMin := clientConfig{
+			Server:    "198.51.100.10:443",
+			Transport: clientConfigTransport{Type: "faketcp"},
+			Obfs: clientConfigObfs{
+				Type:  "gecko",
+				Gecko: clientConfigObfsGecko{Password: "test-psk", MinPacketSize: 1209},
+			},
+		}
+		_, err = badMin.Config()
+		assert.ErrorAs(t, err, &ce)
+		assert.Equal(t, "obfs.gecko.minPacketSize", ce.Field)
+
+		badURI := clientConfig{
+			Server:    "hysteria2://pass@198.51.100.10:443/?obfs=gecko&obfs-password=test",
+			Transport: clientConfigTransport{Type: "faketcp"},
+			Obfs: clientConfigObfs{
+				Gecko: clientConfigObfsGecko{MaxPacketSize: 1400},
+			},
+		}
+		_, err = badURI.Config()
+		assert.ErrorAs(t, err, &ce)
+		assert.Equal(t, "obfs.gecko.maxPacketSize", ce.Field)
+
+		okExactBoundary := clientConfig{
+			Server:    "198.51.100.10:443",
+			Transport: clientConfigTransport{Type: "FakeTCP"},
+			Obfs: clientConfigObfs{
+				Type:  "GeCkO",
+				Gecko: clientConfigObfsGecko{Password: "test-psk", MinPacketSize: 1208, MaxPacketSize: 1208},
+			},
+		}
+		_, err = okExactBoundary.Config()
+		assert.NoError(t, err)
+
+		for _, tc := range []struct {
+			name      string
+			min, max  int
+			wantField string
+		}{
+			{name: "min=1208 with default max=1200", min: 1208, max: 0, wantField: "obfs.gecko"},
+			{name: "default min=512 with max=400", min: 0, max: 400, wantField: "obfs.gecko"},
+			{name: "min greater than max", min: 1000, max: 900, wantField: "obfs.gecko"},
+			{name: "negative min", min: -1, max: 1200, wantField: "obfs.gecko.minPacketSize"},
+			{name: "negative max", min: 512, max: -1, wantField: "obfs.gecko.maxPacketSize"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := clientConfig{
+					Server:    "198.51.100.10:443",
+					Transport: clientConfigTransport{Type: "FakeTCP"},
+					Obfs: clientConfigObfs{
+						Type:  "GeCkO",
+						Gecko: clientConfigObfsGecko{Password: "test-psk", MinPacketSize: tc.min, MaxPacketSize: tc.max},
+					},
+				}
+				var gotErr configError
+				_, err := cfg.Config()
+				assert.ErrorAs(t, err, &gotErr)
+				assert.Equal(t, tc.wantField, gotErr.Field)
+			})
+		}
+
+		okUDP := clientConfig{
+			Server:    "198.51.100.10:443",
+			Transport: clientConfigTransport{Type: "udp"},
+			Obfs: clientConfigObfs{
+				Type:  "gecko",
+				Gecko: clientConfigObfsGecko{Password: "test-psk", MaxPacketSize: 1500},
+			},
+		}
+		_, err = okUDP.Config()
+		assert.NoError(t, err)
+	})
 }
 
 type closeFunc func() error

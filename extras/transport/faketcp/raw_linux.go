@@ -18,8 +18,10 @@ import (
 )
 
 const (
-	defaultRawRecvBuf = 4 * 1024 * 1024
-	defaultRawSendBuf = 2 * 1024 * 1024
+	defaultRawRecvBuf      = 4 * 1024 * 1024
+	defaultRawSendBuf      = 2 * 1024 * 1024
+	maxStartupDrainPackets = 4096
+	maxStartupDrainEINTR   = 1024
 )
 
 // Dial establishes a FakeTCP client connection to remoteAddr on Linux.
@@ -59,7 +61,7 @@ func Dial(remoteAddr *net.UDPAddr, opts Options) (net.PacketConn, error) {
 		return nil, err
 	}
 
-	return dialWithWire(wire, localIP, netip.AddrPortFrom(remoteIP, remotePort), opts)
+	return dialPacketConnWithWire(wire, localIP, netip.AddrPortFrom(remoteIP, remotePort), opts)
 }
 
 // Listen starts a FakeTCP server listener on listenAddr on Linux.
@@ -151,7 +153,7 @@ func Listen(listenAddr *net.UDPAddr, opts Options) (net.PacketConn, error) {
 		}
 	}
 
-	return listenWithWires(wires, resolvedAddr, boundV4, boundV6, opts), nil
+	return listenPacketConnWithWires(wires, resolvedAddr, boundV4, boundV6, opts)
 }
 
 type linuxRawWire struct {
@@ -354,6 +356,49 @@ func writeRawWithRetry(rawConn syscall.RawConn, sendFn func(fd int) error) error
 		}
 		return writeErr
 	}
+}
+
+func drainRawConn(rawConn syscall.RawConn, recvFn func(fd int, buf []byte) error, maxPackets, maxEINTR int) error {
+	var discard [1]byte
+	var drainErr error
+	ctrlErr := rawConn.Control(func(fd uintptr) {
+		drained := 0
+		eintrCount := 0
+		for {
+			err := recvFn(int(fd), discard[:])
+			if err == unix.EINTR {
+				eintrCount++
+				if maxEINTR > 0 && eintrCount >= maxEINTR {
+					drainErr = fmt.Errorf("faketcp: startup drain interrupted %d times", eintrCount)
+					return
+				}
+				continue
+			}
+			if err == unix.EAGAIN || err == unix.EWOULDBLOCK {
+				return
+			}
+			if err != nil {
+				drainErr = fmt.Errorf("faketcp: startup drain recv failed: %w", err)
+				return
+			}
+			drained++
+			if maxPackets > 0 && drained >= maxPackets {
+				drainErr = fmt.Errorf("%w (%d packets)", errStartupDrainLimit, drained)
+				return
+			}
+		}
+	})
+	if ctrlErr != nil {
+		return fmt.Errorf("faketcp: startup drain control failed: %w", ctrlErr)
+	}
+	return drainErr
+}
+
+func (w *linuxRawWire) Drain() error {
+	return drainRawConn(w.rawConn, func(fd int, buf []byte) error {
+		_, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT)
+		return err
+	}, maxStartupDrainPackets, maxStartupDrainEINTR)
 }
 
 func (w *linuxRawWire) ChecksumOffload() bool { return w.isIPv6 }

@@ -367,6 +367,11 @@ func parseTCPPort(addr string) (int, bool) {
 	return p, true
 }
 
+var (
+	fakeTCPListenFunc        = faketcp.Listen
+	setupFakeTCPBlockRSTFunc = firewall.SetupFakeTCPBlockRST
+)
+
 func (c *serverConfig) validateTransport(_ *server.Config) error {
 	switch strings.ToLower(c.Transport.Type) {
 	case "", "udp":
@@ -384,6 +389,9 @@ func (c *serverConfig) validateTransport(_ *server.Config) error {
 	}
 	if it := c.Transport.FakeTCP.IdleTimeout; it != 0 && (it < 10*time.Second || it > 3600*time.Second) {
 		return configError{Field: "transport.faketcp.idleTimeout", Err: errors.New("must be between 10s and 3600s")}
+	}
+	if err := validateFakeTCPGeckoSizes(c.Obfs.Type, c.Obfs.Gecko.MinPacketSize, c.Obfs.Gecko.MaxPacketSize); err != nil {
+		return err
 	}
 
 	listenAddr := c.Listen
@@ -481,43 +489,55 @@ func (c *serverConfig) fillConn(hyConfig *server.Config) error {
 	var packetConn net.PacketConn
 	var cleanup io.Closer
 	if c.isFakeTCP() {
-		ftConn, err := faketcp.Listen(uAddr, faketcp.Options{
+		ftConn, err := fakeTCPListenFunc(uAddr, faketcp.Options{
 			IdleTimeout: c.Transport.FakeTCP.IdleTimeout,
+			BeforeStart: func(info faketcp.BoundInfo) error {
+				if c.Transport.FakeTCP.DisableFirewall {
+					return nil
+				}
+				boundPort := uAddr.Port
+				if la, ok := info.LocalAddr.(*net.UDPAddr); ok && la.Port > 0 {
+					boundPort = la.Port
+				}
+				var ips []net.IP
+				if uAddr.IP != nil && !uAddr.IP.IsUnspecified() {
+					ips = []net.IP{uAddr.IP}
+				}
+				var fwErr error
+				cleanup, fwErr = setupFakeTCPBlockRSTFunc(firewall.FakeTCPRSTRule{
+					IsServer:   true,
+					IPs:        ips,
+					Port:       uint16(boundPort),
+					EnableIPv4: info.IPv4,
+					EnableIPv6: info.IPv6,
+					Warn: func(msg string, warnErr error) {
+						if logger != nil {
+							logger.Warn(msg, zap.Error(warnErr))
+						}
+					},
+				})
+				if fwErr != nil {
+					return configError{Field: "transport.faketcp", Err: fwErr}
+				}
+				return nil
+			},
 		})
 		if err != nil {
-			return configError{Field: "listen", Err: err}
+			var ce configError
+			if !errors.As(err, &ce) {
+				err = configError{Field: "listen", Err: err}
+			}
+			if cleanup != nil {
+				if closeErr := cleanup.Close(); closeErr != nil {
+					if logger != nil {
+						logger.Warn("failed to clean up FakeTCP firewall rules after listen error", zap.Error(closeErr))
+					}
+					err = errors.Join(err, fmt.Errorf("firewall cleanup failed: %w", closeErr))
+				}
+			}
+			return err
 		}
 		packetConn = ftConn
-		if !c.Transport.FakeTCP.DisableFirewall {
-			enableV4, enableV6 := true, false
-			if bf, ok := ftConn.(faketcp.BoundFamilies); ok {
-				enableV4, enableV6 = bf.BoundFamilies()
-			}
-			boundPort := uAddr.Port
-			if la, ok := ftConn.LocalAddr().(*net.UDPAddr); ok && la.Port > 0 {
-				boundPort = la.Port
-			}
-			var ips []net.IP
-			if uAddr.IP != nil && !uAddr.IP.IsUnspecified() {
-				ips = []net.IP{uAddr.IP}
-			}
-			cleanup, err = firewall.SetupFakeTCPBlockRST(firewall.FakeTCPRSTRule{
-				IsServer:   true,
-				IPs:        ips,
-				Port:       uint16(boundPort),
-				EnableIPv4: enableV4,
-				EnableIPv6: enableV6,
-				Warn: func(msg string, warnErr error) {
-					if logger != nil {
-						logger.Warn(msg, zap.Error(warnErr))
-					}
-				},
-			})
-			if err != nil {
-				_ = ftConn.Close()
-				return configError{Field: "transport.faketcp", Err: err}
-			}
-		}
 	} else {
 		conn, err := correctnet.ListenUDP("udp", uAddr)
 		if err != nil {
@@ -536,7 +556,12 @@ func (c *serverConfig) fillConn(hyConfig *server.Config) error {
 	if err != nil {
 		_ = packetConn.Close()
 		if cleanup != nil {
-			_ = cleanup.Close()
+			if closeErr := cleanup.Close(); closeErr != nil {
+				if logger != nil {
+					logger.Warn("failed to clean up firewall rules after obfs error", zap.Error(closeErr))
+				}
+				err = errors.Join(err, fmt.Errorf("firewall cleanup failed: %w", closeErr))
+			}
 		}
 		return err
 	}
@@ -1888,7 +1913,12 @@ func (c *serverConfig) Config() (*server.Config, error) {
 				_ = hyConfig.Conn.Close()
 			}
 			if hyConfig.Cleanup != nil {
-				_ = hyConfig.Cleanup.Close()
+				if closeErr := hyConfig.Cleanup.Close(); closeErr != nil {
+					if logger != nil {
+						logger.Warn("failed to clean up server resources after config error", zap.Error(closeErr))
+					}
+					err = errors.Join(err, fmt.Errorf("cleanup failed: %w", closeErr))
+				}
 			}
 			return nil, err
 		}
@@ -1924,17 +1954,25 @@ func runServerE(v *viper.Viper) (string, error) {
 		return "failed to load server config", err
 	}
 
-	cleanupOnEarlyFail := func() {
+	cleanupOnEarlyFail := func() error {
+		var errs []error
 		if hyConfig.Conn != nil {
-			_ = hyConfig.Conn.Close()
+			if cerr := hyConfig.Conn.Close(); cerr != nil {
+				errs = append(errs, fmt.Errorf("conn close failed: %w", cerr))
+			}
 		}
 		if hyConfig.Cleanup != nil {
-			_ = hyConfig.Cleanup.Close()
+			if cerr := hyConfig.Cleanup.Close(); cerr != nil {
+				errs = append(errs, fmt.Errorf("cleanup failed: %w", cerr))
+			}
 		}
+		return errors.Join(errs...)
 	}
 
 	if ctx.Err() != nil {
-		cleanupOnEarlyFail()
+		if cerr := cleanupOnEarlyFail(); cerr != nil {
+			return "failed to clean up server resources", cerr
+		}
 		logger.Info("received signal, shutting down gracefully")
 		return "", nil
 	}
@@ -1951,14 +1989,24 @@ func runServerE(v *viper.Viper) (string, error) {
 		func(err error) { logger.Fatal("mimic stopped", zap.Error(err)) },
 	)
 	if err != nil {
-		cleanupOnEarlyFail()
+		if cerr := cleanupOnEarlyFail(); cerr != nil {
+			if logger != nil {
+				logger.Warn("failed to clean up server resources after mimic start error", zap.Error(cerr))
+			}
+			err = errors.Join(err, cerr)
+		}
 		return "failed to start mimic", err
 	}
 	defer mimicInst.Close()
 
 	s, err := server.NewServer(hyConfig)
 	if err != nil {
-		cleanupOnEarlyFail()
+		if cerr := cleanupOnEarlyFail(); cerr != nil {
+			if logger != nil {
+				logger.Warn("failed to clean up server resources after server init error", zap.Error(cerr))
+			}
+			err = errors.Join(err, cerr)
+		}
 		return "failed to initialize server", err
 	}
 	closeServer := sync.OnceValue(s.Close)

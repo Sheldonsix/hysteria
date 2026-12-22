@@ -22,6 +22,7 @@ jobs:
   test:
     name: Test FakeTCP & Firewall
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out
         uses: actions/checkout@v7
@@ -38,6 +39,21 @@ jobs:
       - name: Test app firewall & cmd
         working-directory: app
         run: go test -v -count=1 ./internal/firewall/... ./cmd/...
+
+      - name: Run real Linux netns FakeTCP integration tests
+        working-directory: app
+        run: |
+          set -euo pipefail
+          TEST_BIN="$RUNNER_TEMP/hysteria-cmd.test"
+          TEST_LOG="$RUNNER_TEMP/faketcp-integration.log"
+          trap 'rm -f "$TEST_BIN" "$TEST_LOG"' EXIT
+          go test -c -o "$TEST_BIN" ./cmd
+          uname -r
+          nft --version
+          iptables --version
+          ip6tables --version
+          sudo HYSTERIA_FAKETCP_INTEGRATION=1 "$TEST_BIN" -test.v -test.timeout=5m -test.run='^TestFakeTCPLinuxIntegration$' | tee "$TEST_LOG"
+          grep -Eq '^--- PASS: TestFakeTCPLinuxIntegration \(' "$TEST_LOG"
 
   build:
     name: Build Linux binaries

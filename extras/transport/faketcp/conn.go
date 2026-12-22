@@ -124,8 +124,34 @@ func dialWithWire(wire packetWire, localIP netip.Addr, remote netip.AddrPort, op
 	return c, nil
 }
 
-// listenWithWires creates a multi-session server FakeTCP PacketConn over one or two wires.
-func listenWithWires(wires []packetWire, localAddr net.Addr, boundV4, boundV6 bool, opts Options) *fakeTCPConn {
+// listenWithWiresE runs BeforeStart (if configured), drains any packets queued
+// prior to start, and launches server readLoop/gcLoop goroutines. If BeforeStart
+// or Drain returns an error or panics, all wires are closed.
+func listenWithWiresE(wires []packetWire, localAddr net.Addr, boundV4, boundV6 bool, opts Options) (*fakeTCPConn, error) {
+	started := false
+	defer func() {
+		if !started {
+			for _, w := range wires {
+				_ = w.Close()
+			}
+		}
+	}()
+	if opts.BeforeStart != nil {
+		if err := opts.BeforeStart(BoundInfo{
+			LocalAddr: localAddr,
+			IPv4:      boundV4,
+			IPv6:      boundV6,
+		}); err != nil {
+			return nil, err
+		}
+	}
+	for _, w := range wires {
+		if dw, ok := w.(drainableWire); ok {
+			if err := dw.Drain(); err != nil {
+				return nil, err
+			}
+		}
+	}
 	c := newBaseConn(true, wires, localAddr, boundV4, boundV6, opts)
 	for _, w := range wires {
 		c.wg.Add(1)
@@ -133,7 +159,24 @@ func listenWithWires(wires []packetWire, localAddr net.Addr, boundV4, boundV6 bo
 	}
 	c.wg.Add(1)
 	go c.gcLoop()
-	return c
+	started = true
+	return c, nil
+}
+
+func listenPacketConnWithWires(wires []packetWire, localAddr net.Addr, boundV4, boundV6 bool, opts Options) (net.PacketConn, error) {
+	conn, err := listenWithWiresE(wires, localAddr, boundV4, boundV6, opts)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+func dialPacketConnWithWire(wire packetWire, localIP netip.Addr, remote netip.AddrPort, opts Options) (net.PacketConn, error) {
+	conn, err := dialWithWire(wire, localIP, remote, opts)
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (c *fakeTCPConn) clientHandshake(w packetWire, s *session, timeout time.Duration) error {

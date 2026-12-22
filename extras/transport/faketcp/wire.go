@@ -21,6 +21,16 @@ const (
 // ErrUnsupported is returned on non-Linux platforms.
 var ErrUnsupported = errors.New("faketcp transport is only supported on Linux")
 
+var errStartupDrainLimit = errors.New("faketcp: exceeded startup packet drain limit")
+
+// BoundInfo describes the resolved local address and IP families bound by a
+// FakeTCP server listener before packet processing starts.
+type BoundInfo struct {
+	LocalAddr net.Addr
+	IPv4      bool
+	IPv6      bool
+}
+
 // Options configures FakeTCP client and server connections.
 type Options struct {
 	// HandshakeTimeout limits client fake 3-way handshake duration. Defaults to 5s.
@@ -33,6 +43,14 @@ type Options struct {
 	// Control is invoked on underlying raw socket and route-probe file descriptors
 	// before use (e.g. SO_BINDTODEVICE, SO_MARK).
 	Control func(fd int) error
+	// BeforeStart is invoked on server Listen after port reservation and raw
+	// sockets are bound, and before pre-start buffered packets are drained and
+	// readLoop/gcLoop start. This guarantees FakeTCP never emits SYN|ACK before
+	// anti-RST rules installed in BeforeStart are active and never processes
+	// stale pre-rule queued packets. It does not prevent normal closed-port
+	// kernel RST packets arriving before the caller installs firewall rules.
+	// Returning an error closes all bound sockets and fails Listen.
+	BeforeStart func(info BoundInfo) error
 
 	// Internal test overrides (zero means default).
 	halfOpenTimeout time.Duration
@@ -92,6 +110,10 @@ type packetWire interface {
 	SetReadBuffer(bytes int) error
 	SetWriteBuffer(bytes int) error
 	Close() error
+}
+
+type drainableWire interface {
+	Drain() error
 }
 
 func normalizeIP(ip net.IP) netip.Addr {

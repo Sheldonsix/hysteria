@@ -2,12 +2,17 @@ package cmd
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
 
+	"github.com/apernet/hysteria/app/v2/internal/firewall"
 	"github.com/apernet/hysteria/core/v2/server"
 	"github.com/apernet/hysteria/extras/v2/realm"
+	"github.com/apernet/hysteria/extras/v2/transport/faketcp"
 	eUtils "github.com/apernet/hysteria/extras/v2/utils"
 	"github.com/stretchr/testify/assert"
 
@@ -490,6 +495,333 @@ func TestServerFakeTCPValidationAndQUICFlags(t *testing.T) {
 			ACME:      &serverConfigACME{DisableTLSALPN: true},
 		}
 		assert.NoError(t, cLegacyOK.validateTransport(nil))
+	})
+
+	t.Run("validates gecko packet sizes with faketcp MTU budget", func(t *testing.T) {
+		okDefault := serverConfig{
+			Listen:    ":443",
+			Transport: serverConfigTransport{Type: "faketcp"},
+			Obfs:      serverConfigObfs{Type: "gecko"},
+		}
+		assert.NoError(t, okDefault.validateTransport(nil))
+
+		okBoundary := serverConfig{
+			Listen:    ":443",
+			Transport: serverConfigTransport{Type: "faketcp"},
+			Obfs: serverConfigObfs{
+				Type:  "gecko",
+				Gecko: serverConfigObfsGecko{MinPacketSize: 512, MaxPacketSize: 1208},
+			},
+		}
+		assert.NoError(t, okBoundary.validateTransport(nil))
+
+		badMax := serverConfig{
+			Listen:    ":443",
+			Transport: serverConfigTransport{Type: "faketcp"},
+			Obfs: serverConfigObfs{
+				Type:  "gecko",
+				Gecko: serverConfigObfsGecko{MaxPacketSize: 1209},
+			},
+		}
+		var ce configError
+		err := badMax.validateTransport(nil)
+		assert.ErrorAs(t, err, &ce)
+		assert.Equal(t, "obfs.gecko.maxPacketSize", ce.Field)
+
+		badMin := serverConfig{
+			Listen:    ":443",
+			Transport: serverConfigTransport{Type: "faketcp"},
+			Obfs: serverConfigObfs{
+				Type:  "gecko",
+				Gecko: serverConfigObfsGecko{MinPacketSize: 1209},
+			},
+		}
+		err = badMin.validateTransport(nil)
+		assert.ErrorAs(t, err, &ce)
+		assert.Equal(t, "obfs.gecko.minPacketSize", ce.Field)
+
+		okExactBoundary := serverConfig{
+			Listen:    ":443",
+			Transport: serverConfigTransport{Type: "FakeTCP"},
+			Obfs: serverConfigObfs{
+				Type:  "GeCkO",
+				Gecko: serverConfigObfsGecko{MinPacketSize: 1208, MaxPacketSize: 1208},
+			},
+		}
+		assert.NoError(t, okExactBoundary.validateTransport(nil))
+
+		for _, tc := range []struct {
+			name      string
+			min, max  int
+			wantField string
+		}{
+			{name: "min=1208 with default max=1200", min: 1208, max: 0, wantField: "obfs.gecko"},
+			{name: "default min=512 with max=400", min: 0, max: 400, wantField: "obfs.gecko"},
+			{name: "min greater than max", min: 1000, max: 900, wantField: "obfs.gecko"},
+			{name: "negative min", min: -1, max: 1200, wantField: "obfs.gecko.minPacketSize"},
+			{name: "negative max", min: 512, max: -1, wantField: "obfs.gecko.maxPacketSize"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfg := serverConfig{
+					Listen:    ":443",
+					Transport: serverConfigTransport{Type: "FakeTCP"},
+					Obfs: serverConfigObfs{
+						Type:  "GeCkO",
+						Gecko: serverConfigObfsGecko{MinPacketSize: tc.min, MaxPacketSize: tc.max},
+					},
+				}
+				var gotErr configError
+				err := cfg.validateTransport(nil)
+				assert.ErrorAs(t, err, &gotErr)
+				assert.Equal(t, tc.wantField, gotErr.Field)
+			})
+		}
+
+		okUDP := serverConfig{
+			Listen:    ":443",
+			Transport: serverConfigTransport{Type: "udp"},
+			Obfs: serverConfigObfs{
+				Type:  "gecko",
+				Gecko: serverConfigObfsGecko{MaxPacketSize: 1500},
+			},
+		}
+		assert.NoError(t, okUDP.validateTransport(nil))
+	})
+}
+
+type stubPacketConn struct {
+	net.PacketConn
+	closed bool
+}
+
+func (s *stubPacketConn) Close() error {
+	s.closed = true
+	return nil
+}
+
+func TestServerFakeTCPStartupOrder(t *testing.T) {
+	origListen := fakeTCPListenFunc
+	origSetupFW := setupFakeTCPBlockRSTFunc
+	t.Cleanup(func() {
+		fakeTCPListenFunc = origListen
+		setupFakeTCPBlockRSTFunc = origSetupFW
+	})
+
+	t.Run("installs anti-RST inside BeforeStart for realistic bind modes", func(t *testing.T) {
+		bindCases := []struct {
+			name      string
+			listen    string
+			boundAddr *net.UDPAddr
+			wantV4    bool
+			wantV6    bool
+			wantIPs   []net.IP
+		}{
+			{
+				name:      "specific ipv4",
+				listen:    "192.0.2.10:0",
+				boundAddr: &net.UDPAddr{IP: net.ParseIP("192.0.2.10"), Port: 44321},
+				wantV4:    true,
+				wantV6:    false,
+				wantIPs:   []net.IP{net.ParseIP("192.0.2.10")},
+			},
+			{
+				name:      "specific ipv6",
+				listen:    "[2001:db8::1]:0",
+				boundAddr: &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 44322},
+				wantV4:    false,
+				wantV6:    true,
+				wantIPs:   []net.IP{net.ParseIP("2001:db8::1")},
+			},
+			{
+				name:      "wildcard dual-stack",
+				listen:    ":0",
+				boundAddr: &net.UDPAddr{IP: net.IPv6zero, Port: 44323},
+				wantV4:    true,
+				wantV6:    true,
+				wantIPs:   nil,
+			},
+			{
+				name:      "wildcard ipv6-degraded",
+				listen:    ":0",
+				boundAddr: &net.UDPAddr{IP: net.IPv4zero, Port: 44324},
+				wantV4:    true,
+				wantV6:    false,
+				wantIPs:   nil,
+			},
+		}
+
+		for _, bc := range bindCases {
+			t.Run(bc.name, func(t *testing.T) {
+				var events []string
+				var gotRule firewall.FakeTCPRSTRule
+				fwClosed := false
+
+				setupFakeTCPBlockRSTFunc = func(rule firewall.FakeTCPRSTRule) (io.Closer, error) {
+					events = append(events, "firewall")
+					gotRule = rule
+					return closeFunc(func() error {
+						fwClosed = true
+						return nil
+					}), nil
+				}
+				fakeTCPListenFunc = func(_ *net.UDPAddr, opts faketcp.Options) (net.PacketConn, error) {
+					events = append(events, "bind")
+					if opts.BeforeStart != nil {
+						if err := opts.BeforeStart(faketcp.BoundInfo{
+							LocalAddr: bc.boundAddr,
+							IPv4:      bc.wantV4,
+							IPv6:      bc.wantV6,
+						}); err != nil {
+							return nil, err
+						}
+					}
+					events = append(events, "start")
+					return &stubPacketConn{}, nil
+				}
+
+				c := serverConfig{
+					Listen:    bc.listen,
+					Transport: serverConfigTransport{Type: "faketcp"},
+				}
+				hyCfg := &server.Config{}
+				assert.NoError(t, c.fillConn(hyCfg))
+				assert.Equal(t, []string{"bind", "firewall", "start"}, events)
+				assert.True(t, gotRule.IsServer)
+				assert.Equal(t, uint16(bc.boundAddr.Port), gotRule.Port)
+				assert.Equal(t, bc.wantV4, gotRule.EnableIPv4)
+				assert.Equal(t, bc.wantV6, gotRule.EnableIPv6)
+				assert.Equal(t, bc.wantIPs, gotRule.IPs)
+				assert.NotNil(t, hyCfg.Conn)
+				assert.NotNil(t, hyCfg.Cleanup)
+				assert.NoError(t, hyCfg.Cleanup.Close())
+				assert.True(t, fwClosed)
+			})
+		}
+	})
+
+	t.Run("listen failure after BeforeStart rolls back cleanup and joins close error", func(t *testing.T) {
+		drainErr := errors.New("drain limit reached")
+		closeErr := errors.New("nft delete failed")
+		fwClosed := false
+		setupFakeTCPBlockRSTFunc = func(firewall.FakeTCPRSTRule) (io.Closer, error) {
+			return closeFunc(func() error {
+				fwClosed = true
+				return closeErr
+			}), nil
+		}
+		fakeTCPListenFunc = func(_ *net.UDPAddr, opts faketcp.Options) (net.PacketConn, error) {
+			if opts.BeforeStart != nil {
+				if err := opts.BeforeStart(faketcp.BoundInfo{
+					LocalAddr: &net.UDPAddr{IP: net.IPv4zero, Port: 4433},
+					IPv4:      true,
+				}); err != nil {
+					return nil, err
+				}
+			}
+			return nil, drainErr
+		}
+
+		c := serverConfig{
+			Listen:    ":4433",
+			Transport: serverConfigTransport{Type: "faketcp"},
+		}
+		err := c.fillConn(&server.Config{})
+		assert.True(t, fwClosed)
+		assert.ErrorIs(t, err, drainErr)
+		assert.ErrorIs(t, err, closeErr)
+	})
+
+	t.Run("firewall failure wraps configError under transport.faketcp", func(t *testing.T) {
+		fwErr := errors.New("nft failed")
+		setupFakeTCPBlockRSTFunc = func(firewall.FakeTCPRSTRule) (io.Closer, error) {
+			return nil, fwErr
+		}
+		fakeTCPListenFunc = func(_ *net.UDPAddr, opts faketcp.Options) (net.PacketConn, error) {
+			if opts.BeforeStart != nil {
+				if err := opts.BeforeStart(faketcp.BoundInfo{
+					LocalAddr: &net.UDPAddr{IP: net.IPv4zero, Port: 4433},
+					IPv4:      true,
+				}); err != nil {
+					return nil, err
+				}
+			}
+			return &stubPacketConn{}, nil
+		}
+
+		c := serverConfig{
+			Listen:    ":4433",
+			Transport: serverConfigTransport{Type: "faketcp"},
+		}
+		var ce configError
+		err := c.fillConn(&server.Config{})
+		assert.ErrorAs(t, err, &ce)
+		assert.Equal(t, "transport.faketcp", ce.Field)
+		assert.ErrorIs(t, err, fwErr)
+	})
+
+	t.Run("disableFirewall skips setup", func(t *testing.T) {
+		called := false
+		setupFakeTCPBlockRSTFunc = func(firewall.FakeTCPRSTRule) (io.Closer, error) {
+			called = true
+			return nil, nil
+		}
+		fakeTCPListenFunc = func(_ *net.UDPAddr, opts faketcp.Options) (net.PacketConn, error) {
+			if opts.BeforeStart != nil {
+				if err := opts.BeforeStart(faketcp.BoundInfo{
+					LocalAddr: &net.UDPAddr{IP: net.IPv4zero, Port: 4433},
+					IPv4:      true,
+				}); err != nil {
+					return nil, err
+				}
+			}
+			return &stubPacketConn{}, nil
+		}
+
+		c := serverConfig{
+			Listen: ":4433",
+			Transport: serverConfigTransport{
+				Type:    "faketcp",
+				FakeTCP: serverConfigTransportFakeTCP{DisableFirewall: true},
+			},
+		}
+		hyCfg := &server.Config{}
+		assert.NoError(t, c.fillConn(hyCfg))
+		assert.False(t, called)
+		assert.Nil(t, hyCfg.Cleanup)
+	})
+
+	t.Run("wrapObfs failure closes both conn and firewall cleanup and joins close error", func(t *testing.T) {
+		conn := &stubPacketConn{}
+		fwClosed := false
+		closeErr := errors.New("cleanup failed")
+		setupFakeTCPBlockRSTFunc = func(firewall.FakeTCPRSTRule) (io.Closer, error) {
+			return closeFunc(func() error {
+				fwClosed = true
+				return closeErr
+			}), nil
+		}
+		fakeTCPListenFunc = func(_ *net.UDPAddr, opts faketcp.Options) (net.PacketConn, error) {
+			if opts.BeforeStart != nil {
+				if err := opts.BeforeStart(faketcp.BoundInfo{
+					LocalAddr: &net.UDPAddr{IP: net.IPv4zero, Port: 4433},
+					IPv4:      true,
+				}); err != nil {
+					return nil, err
+				}
+			}
+			return conn, nil
+		}
+
+		c := serverConfig{
+			Listen:    ":4433",
+			Transport: serverConfigTransport{Type: "faketcp"},
+			Obfs:      serverConfigObfs{Type: "invalid-obfs"},
+		}
+		err := c.fillConn(&server.Config{})
+		assert.ErrorContains(t, err, "unsupported obfuscation type")
+		assert.ErrorIs(t, err, closeErr)
+		assert.True(t, conn.closed)
+		assert.True(t, fwClosed)
 	})
 }
 
